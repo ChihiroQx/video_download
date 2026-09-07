@@ -1,0 +1,9 @@
+{
+  "geometry": "860x820+660+104",
+  "out_dir": "E:/Chihiro/夺命许愿",
+  "audio": false,
+  "check_all_eps": true,
+  "duration": "",
+  "skip_exist": true,
+  "sniff_concurrency": "4"
+}
