@@ -1,0 +1,62 @@
+name: Build release packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version, for example 0.1.0'
+        required: true
+        default: '0.1.0'
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - run: choco install innosetup -y
+      - run: python packaging/build.py --version ${{ inputs.version || github.ref_name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: |
+            dist/*.zip
+            release/*
+
+  macos-intel:
+    runs-on: macos-13
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - run: python packaging/build.py --version ${{ inputs.version || github.ref_name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-intel-dmg
+          path: |
+            dist/*.dmg
+            dist/*.zip
+
+  macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r requirements.txt
+      - run: python packaging/build.py --version ${{ inputs.version || github.ref_name }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-dmg
+          path: |
+            dist/*.dmg
+            dist/*.zip

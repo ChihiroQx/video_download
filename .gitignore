@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+
+build/
+dist/
+browsers/
+
+# Per-user application data
+settings.json
+/rules.json
+gui_settings.json

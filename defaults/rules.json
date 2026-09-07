@@ -1,0 +1,11 @@
+﻿{
+  "rules": [
+    {
+      "name": "olevod",
+      "domain": "olevod.com",
+      "url_pattern": "/player/vod/(.+)-(\\d+)\\.html",
+      "episode_pattern": "title=\"第(\\d+)集\"",
+      "url_template": "{origin}/player/vod/{vid}-{ep}.html"
+    }
+  ]
+}

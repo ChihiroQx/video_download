@@ -32,16 +32,32 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from PIL import Image, ImageTk
+try:
+    from PIL import Image, ImageTk
+except ImportError:
+    Image = None
+    ImageTk = None
+
+from app_runtime import (
+    configure_playwright_browsers,
+    default_output_dir,
+    ensure_user_data_dir,
+    is_frozen,
+    migrate_legacy_data,
+    open_directory,
+    seed_user_file,
+    user_data_path,
+)
+from download_engine import DownloadCancelled, DownloadPaused, download_video, extract_metadata
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
       'AppleWebKit/537.36 (KHTML, like Gecko) '
       'Chrome/126.0.0.0 Safari/537.36')
 
-DEFAULT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_DIR = str(default_output_dir())
 THUMB_SIZE = (240, 240)  # 封面长边上限,等比缩放适配横竖
-SETTINGS_PATH = os.path.join(DEFAULT_DIR, 'gui_settings.json')
-RULES_PATH = os.path.join(DEFAULT_DIR, 'rules.json')
+SETTINGS_PATH = str(user_data_path('settings.json'))
+RULES_PATH = str(user_data_path('rules.json'))
 
 # 嗅探等待(秒):先等页面加载,再尝试触发播放,再补等流请求
 SNIFF_LOAD_WAIT_MS = 8000
@@ -60,6 +76,25 @@ def find_ffmpeg():
     return shutil.which('ffmpeg')
 
 
+def check_dependencies():
+    missing = []
+    if Image is None or ImageTk is None:
+        missing.append('Pillow')
+    try:
+        import yt_dlp  # noqa: F401
+    except ImportError:
+        missing.append('yt-dlp')
+    if not find_ffmpeg():
+        missing.append('FFmpeg')
+    try:
+        import playwright  # noqa: F401
+    except ImportError:
+        missing.append('Playwright')
+    if is_frozen() and not configure_playwright_browsers():
+        missing.append('内置 Chromium')
+    return missing
+
+
 def fmt_duration(sec):
     if sec is None:
         return ''
@@ -72,6 +107,15 @@ def fmt_duration(sec):
 def safe_name(s):
     return re.sub(r'[\\/:*?"<>|\r\n]+', '_', str(s)).strip()[:120]
 
+
+def fmt_bytes(value):
+    if value is None:
+        return '--'
+    size = float(value)
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if size < 1024 or unit == 'TiB':
+            return f'{size:.1f} {unit}' if unit != 'B' else f'{size:.0f} {unit}'
+        size /= 1024
 
 def load_json(path, default):
     if os.path.exists(path):
@@ -133,7 +177,7 @@ class BrowserPool:
         self._log = log_fn or (lambda _m: None)
         self._pw = None
         self._browser = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def _ensure(self):
         if self._browser:
@@ -145,6 +189,13 @@ class BrowserPool:
             return False
         try:
             self._pw = sync_playwright().start()
+            if configure_playwright_browsers():
+                try:
+                    self._browser = self._pw.chromium.launch(headless=True)
+                    self._log('内置 Chromium 已启动，后续嗅探将复用。\n')
+                    return True
+                except Exception as e:
+                    self._log(f'内置 Chromium 启动失败: {e}\n')
             for channel in ('chrome', 'msedge'):
                 try:
                     self._browser = self._pw.chromium.launch(
@@ -153,7 +204,7 @@ class BrowserPool:
                     return True
                 except Exception:
                     continue
-            self._log('未找到可用浏览器(需 Chrome 或 Edge)。\n')
+            self._log('未找到可用浏览器。\n')
             self.close()
             return False
         except Exception as e:
@@ -199,6 +250,9 @@ class App:
         self.browser_pool = None
         self._dl_queue = []             # 批量队列中追加的 row_idx
         self._dl_active = False         # 下载线程是否在跑
+        ensure_user_data_dir()
+        migrate_legacy_data()
+        seed_user_file('rules.json')
         self.config = RuleConfig(RULES_PATH)
         self.settings = load_json(SETTINGS_PATH, {})
         root.title('视频下载工具')
@@ -392,7 +446,7 @@ class App:
         d = self.out_dir_var.get().strip() or DEFAULT_DIR
         os.makedirs(d, exist_ok=True)
         try:
-            os.startfile(d)
+            open_directory(d)
         except Exception as e:
             messagebox.showerror('错误', f'无法打开目录: {e}')
 
@@ -838,53 +892,29 @@ class App:
             self.q.put(('done', None))
 
     def _extract_via_ytdlp(self, url):
-        cmd = [sys.executable, '-m', 'yt_dlp',
-               '--flat-playlist', '--dump-json', '--no-warnings',
-               '--socket-timeout', '20']
-        if 'bilibili' in url or 'b23.tv' in url:
-            cmd += ['--add-header', 'Referer:https://www.bilibili.com/']
-        cmd += [url]
-        env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1')
-        try:
-            proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding='utf-8', errors='replace', env=env)
-        except Exception as e:
-            self._log(f'yt-dlp 运行失败: {e}\n')
-            return []
-
+        headers = {'Referer': 'https://www.bilibili.com/'} if (
+            'bilibili' in url or 'b23.tv' in url) else None
+        records = extract_metadata(
+            url, headers=headers,
+            should_cancel=lambda: self.extract_cancelled,
+            log=self._log)
         items = []
-        for line in proc.stdout:
+        for record in records:
             if self.extract_cancelled:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
                 break
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                v = json.loads(line)
-            except json.JSONDecodeError:
-                # 非 JSON 的提示行也记一下关键错误
-                if 'ERROR' in line or 'error' in line.lower():
-                    self._log(line + '\n')
-                continue
-            if v.get('_type') == 'playlist':
+            if record.get('_type') == 'playlist':
                 continue
             items.append({
-                'title': v.get('title') or v.get('id') or '未知',
-                'url': v.get('webpage_url') or v.get('original_url') or v.get('url') or url,
-                'thumbnail': self._thumb_url(v),
-                'duration': v.get('duration'),
+                'title': record.get('title') or record.get('id') or '未知',
+                'url': (record.get('webpage_url') or record.get('original_url') or
+                        record.get('url') or url),
+                'thumbnail': self._thumb_url(record),
+                'duration': record.get('duration'),
                 'is_m3u8': False,
                 'is_episode': False,
                 'referer': None,
             })
-        proc.wait()
         return items
-
     @staticmethod
     def _thumb_url(v):
         t = v.get('thumbnail')
@@ -1442,31 +1472,33 @@ class App:
             self.q.put(('done', None))
 
     def _download_regular(self, url, out_dir, ffmpeg, row_idx=None):
-        cmd = [sys.executable, '-m', 'yt_dlp',
-               '--ffmpeg-location', ffmpeg,
-               '--retries', '5', '--fragment-retries', '5',
-               '--no-playlist',
-               '--user-agent', UA, '--newline',
-               '--concurrent-fragments', '8']
-        if 'bilibili' in url or 'b23.tv' in url:
-            cmd += ['--add-header', 'Referer:https://www.bilibili.com/']
-        cmd += ['-f', 'bv*+ba/b', '--merge-output-format', 'mp4',
-                '-o', os.path.join(out_dir, '%(title)s.%(ext)s'), url]
-        return self._run_download(cmd, out_dir, row_idx)
+        headers = {'Referer': 'https://www.bilibili.com/'} if (
+            'bilibili' in url or 'b23.tv' in url) else None
+        options = {
+            'ffmpeg_location': ffmpeg,
+            'retries': 5,
+            'fragment_retries': 5,
+            'format': 'bv*+ba/b',
+            'merge_output_format': 'mp4',
+            'outtmpl': os.path.join(out_dir, '%(title)s.%(ext)s'),
+        }
+        if headers:
+            options['http_headers'] = headers
+        return self._run_download(url, options, out_dir, row_idx)
 
     def _download_m3u8(self, url, title, referer, out_dir, ffmpeg, row_idx=None):
-        name = safe_name(title)
-        cmd = [sys.executable, '-m', 'yt_dlp',
-               '--ffmpeg-location', ffmpeg,
-               '--retries', '5', '--fragment-retries', '5',
-               '--user-agent', UA, '--newline',
-               '--concurrent-fragments', '8']
+        options = {
+            'ffmpeg_location': ffmpeg,
+            'retries': 5,
+            'fragment_retries': 5,
+            'format': 'bv*+ba/b',
+            'merge_output_format': 'mp4',
+            'concurrent_fragment_downloads': 8,
+            'outtmpl': os.path.join(out_dir, safe_name(title) + '.%(ext)s'),
+        }
         if referer:
-            cmd += ['--add-header', f'Referer:{referer}']
-        cmd += ['-f', 'bv*+ba/b', '--merge-output-format', 'mp4',
-                '-o', os.path.join(out_dir, name + '.%(ext)s'), url]
-        return self._run_download(cmd, out_dir, row_idx)
-
+            options['http_headers'] = {'Referer': referer}
+        return self._run_download(url, options, out_dir, row_idx)
     def _download_episode(self, r, out_dir, ffmpeg, row_idx=None, pool=None):
         """下载剧集条目:先嗅探该集的 m3u8,再下载。"""
         url = r['url']
@@ -1484,8 +1516,8 @@ class App:
             return None
         return self._download_m3u8(streams[0], r['title'], url, out_dir, ffmpeg, row_idx)
 
-    def _run_download(self, cmd, out_dir, row_idx=None):
-        """执行下载命令,支持单行/全局暂停取消,返回路径 / 'CANCELLED' / None。"""
+    def _run_download(self, url, options, out_dir, row_idx=None):
+        """执行下载任务，支持暂停、取消和断点续传。"""
         row = self.rows[row_idx] if row_idx is not None and 0 <= row_idx < len(self.rows) else None
         while True:
             if self.cancelled or (row and row.get('cancelled')):
@@ -1496,81 +1528,61 @@ class App:
 
             before = {f for f in os.listdir(out_dir) if f.lower().endswith(('.mp4', '.mkv', '.webm'))}
             before_mtime = {f: os.path.getmtime(os.path.join(out_dir, f)) for f in before}
-            env = dict(os.environ, PYTHONIOENCODING='utf-8', PYTHONUTF8='1')
-            try:
-                proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, encoding='utf-8', errors='replace',
-                    env=env, bufsize=1)
-            except Exception as e:
-                self._log(f'启动下载失败: {e}\n')
-                return None
-            self.current_proc = proc
-            aborted = False
-            for line in proc.stdout:
-                row_cancelled = bool(row and row.get('cancelled'))
-                row_paused = bool(row and row.get('paused'))
-                if self.cancelled or row_cancelled:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    self.current_proc = None
-                    return 'CANCELLED'
-                if self.paused or row_paused:
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    proc.wait()
-                    self.current_proc = None
-                    aborted = True
-                    break
-                if '%' in line and ('ETA' in line or '/s' in line or 'KiB' in line or 'MiB' in line):
-                    self._status(line.strip()[:80])
-                    if row_idx is not None:
-                        m = re.search(r'(\d+\.?\d*)%', line)
-                        pct = m.group(1) if m else '?'
-                        self._set_row_status(row_idx, f'下载中 {pct}%', '#0066cc')
-                else:
-                    if 'Downloading fragment' in line:
-                        continue
-                    self._log(line)
 
-            self.current_proc = None
-            try:
-                proc.wait()
-            except Exception:
-                pass
+            def should_cancel():
+                return self.cancelled or bool(row and row.get('cancelled'))
 
-            still_paused = self.paused or (row and row.get('paused'))
-            if aborted or still_paused:
-                self._log('已暂停,当前视频保留进度(断点续传)。\n')
+            def should_pause():
+                return self.paused or bool(row and row.get('paused'))
+
+            def on_progress(status):
+                if status.get('status') != 'downloading':
+                    return
+                downloaded = status.get('downloaded_bytes') or 0
+                total = status.get('total_bytes') or status.get('total_bytes_estimate')
+                pct = f'{downloaded * 100 / total:.1f}' if total else '?'
+                speed = status.get('speed')
+                speed_text = f'{fmt_bytes(speed)}/s' if speed else '速度计算中'
+                eta = status.get('eta')
+                eta_text = f' · 剩余 {fmt_duration(eta)}' if eta is not None else ''
+                total_text = f' / {fmt_bytes(total)}' if total else ''
+                self._status(
+                    f'下载中 {pct}% · {fmt_bytes(downloaded)}{total_text} · '
+                    f'{speed_text}{eta_text}')
+                if row_idx is not None:
+                    self._set_row_status(
+                        row_idx, f'下载中 {pct}% · {speed_text}', '#0066cc')
+
+            try:
+                download_video(
+                    url, options, should_cancel, should_pause, on_progress, self._log)
+            except DownloadCancelled:
+                return 'CANCELLED'
+            except DownloadPaused:
+                self._log('已暂停，当前视频保留进度（断点续传）。\n')
                 continue
-
-            if proc.returncode != 0:
-                if self.cancelled or (row and row.get('cancelled')):
+            except Exception as e:
+                if should_cancel():
                     return 'CANCELLED'
-                self._log(f'下载失败(错误码 {proc.returncode})\n')
+                self._log(f'下载失败: {e}\n')
                 return None
 
             after_files = [f for f in os.listdir(out_dir)
                            if f.lower().endswith(('.mp4', '.mkv', '.webm'))]
             candidates = []
-            for f in after_files:
-                p = os.path.join(out_dir, f)
-                if f not in before:
-                    candidates.append(p)
-                elif os.path.getmtime(p) > before_mtime.get(f, 0) + 0.5:
-                    candidates.append(p)
+            for filename in after_files:
+                output = os.path.join(out_dir, filename)
+                if filename not in before:
+                    candidates.append(output)
+                elif os.path.getmtime(output) > before_mtime.get(filename, 0) + 0.5:
+                    candidates.append(output)
             if candidates:
-                candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+                candidates.sort(key=lambda output: os.path.getmtime(output), reverse=True)
                 mp4 = candidates[0]
                 self._log(f'视频已保存: {mp4}\n')
                 return mp4
-            self._log('下载失败或文件已存在(被跳过)。\n')
+            self._log('下载完成，但未找到新增的视频文件。\n')
             return None
-
 
     def _extract_audio(self, mp4, ffmpeg, duration):
         suffix = f'_前{duration}秒' if duration else ''
@@ -1695,10 +1707,21 @@ class ConfigWindow(tk.Toplevel):
 
 
 def main():
+    missing = check_dependencies()
+    if missing:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror(
+            '启动失败',
+            '应用资源不完整，缺少：\n\n' + '\n'.join(missing) +
+            '\n\n请重新安装完整安装包。')
+        root.destroy()
+        return 1
     root = tk.Tk()
     App(root)
     root.mainloop()
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
