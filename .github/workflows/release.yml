@@ -4,15 +4,26 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version, for example 0.1.0'
+        description: 'Release version, for example 0.2.0'
         required: true
-        default: '0.1.0'
+        default: '0.2.0'
   push:
     tags:
       - 'v*'
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      value: ${{ steps.set.outputs.value }}
+    steps:
+      - id: set
+        run: |
+          raw='${{ inputs.version || github.ref_name }}'
+          echo "value=${raw#v}" >> "$GITHUB_OUTPUT"
+
   windows:
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,7 +32,7 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install -r requirements.txt
       - run: choco install innosetup -y
-      - run: python packaging/build.py --version ${{ inputs.version || github.ref_name }}
+      - run: python packaging/build.py --version ${{ needs.version.outputs.value }}
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installer
@@ -30,6 +41,7 @@ jobs:
             release/*
 
   macos-intel:
+    needs: version
     runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +49,7 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -r requirements.txt
-      - run: python packaging/build.py --version ${{ inputs.version || github.ref_name }}
+      - run: python packaging/build.py --version ${{ needs.version.outputs.value }}
       - uses: actions/upload-artifact@v4
         with:
           name: macos-intel-dmg
@@ -46,6 +58,7 @@ jobs:
             dist/*.zip
 
   macos-arm64:
+    needs: version
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
@@ -53,10 +66,27 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install -r requirements.txt
-      - run: python packaging/build.py --version ${{ inputs.version || github.ref_name }}
+      - run: python packaging/build.py --version ${{ needs.version.outputs.value }}
       - uses: actions/upload-artifact@v4
         with:
           name: macos-arm64-dmg
           path: |
             dist/*.dmg
             dist/*.zip
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos-intel, macos-arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**
+          fail_on_unmatched_files: true
+          generate_release_notes: true

@@ -9,7 +9,7 @@
 
 双引擎:
     - 主流站:yt-dlp 直接解析
-    - 加密站(olevod 等):Playwright 浏览器嗅探真实视频流(m3u8)
+    - 网页播放器站:Playwright 通用嗅探 + 站点档案(rules.json)
 
 依赖:
     yt-dlp        -> pip install yt-dlp
@@ -19,13 +19,11 @@
 """
 
 import io
-import json
 import os
 import queue
 import re
 import shutil
 import subprocess
-import sys
 import threading
 import time
 import urllib.request
@@ -48,21 +46,23 @@ from app_runtime import (
     seed_user_file,
     user_data_path,
 )
-from download_engine import DownloadCancelled, DownloadPaused, download_video, extract_metadata
-
-UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-      'AppleWebKit/537.36 (KHTML, like Gecko) '
-      'Chrome/126.0.0.0 Safari/537.36')
+from download_engine import DownloadCancelled, DownloadPaused, download_video
+from extractor import enrich_media_sizes, extract_via_ytdlp, sniff_via_playwright
+from site_rules import RuleConfig, load_json, save_json
+from sniffer import BrowserPool, sniff_page
+from stream_utils import (
+    DEFAULT_UA as UA,
+    first_stream_url,
+    fmt_bytes,
+    fmt_duration,
+    format_item_tag,
+    select_preferred_sources,
+)
 
 DEFAULT_DIR = str(default_output_dir())
 THUMB_SIZE = (240, 240)  # 封面长边上限,等比缩放适配横竖
 SETTINGS_PATH = str(user_data_path('settings.json'))
 RULES_PATH = str(user_data_path('rules.json'))
-
-# 嗅探等待(秒):先等页面加载,再尝试触发播放,再补等流请求
-SNIFF_LOAD_WAIT_MS = 8000
-SNIFF_PLAY_WAIT_MS = 4000
-SNIFF_EXTRA_WAIT_MS = 3000
 
 
 def find_ffmpeg():
@@ -95,143 +95,8 @@ def check_dependencies():
     return missing
 
 
-def fmt_duration(sec):
-    if sec is None:
-        return ''
-    sec = int(sec)
-    h, rem = divmod(sec, 3600)
-    m, s = divmod(rem, 60)
-    return f'{h}:{m:02d}:{s:02d}' if h else f'{m}:{s:02d}'
-
-
 def safe_name(s):
     return re.sub(r'[\\/:*?"<>|\r\n]+', '_', str(s)).strip()[:120]
-
-
-def fmt_bytes(value):
-    if value is None:
-        return '--'
-    size = float(value)
-    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
-        if size < 1024 or unit == 'TiB':
-            return f'{size:.1f} {unit}' if unit != 'B' else f'{size:.0f} {unit}'
-        size /= 1024
-
-def load_json(path, default):
-    if os.path.exists(path):
-        try:
-            with open(path, encoding='utf-8') as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return default
-
-
-def save_json(path, data):
-    try:
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
-
-
-DEFAULT_RULES = [
-    {
-        'name': 'olevod',
-        'domain': 'olevod.com',
-        'url_pattern': r'/player/vod/(.+)-(\d+)\.html',
-        'episode_pattern': r'title="第(\d+)集"',
-        'url_template': '{origin}/player/vod/{vid}-{ep}.html',
-    },
-]
-
-
-class RuleConfig:
-    """站点规则配置(剧集提取规律),持久化到 JSON。"""
-
-    def __init__(self, path):
-        self.path = path
-        self.rules = self._load()
-
-    def _load(self):
-        data = load_json(self.path, None)
-        if isinstance(data, dict) and 'rules' in data:
-            return data['rules']
-        return [dict(r) for r in DEFAULT_RULES]
-
-    def save(self):
-        save_json(self.path, {'rules': self.rules})
-
-    def find_rule(self, url):
-        for r in self.rules:
-            dom = r.get('domain')
-            if dom and dom in url:
-                return r
-        return None
-
-
-class BrowserPool:
-    """复用同一个 Playwright 浏览器,多集嗅探时避免反复冷启动。"""
-
-    def __init__(self, log_fn=None):
-        self._log = log_fn or (lambda _m: None)
-        self._pw = None
-        self._browser = None
-        self._lock = threading.RLock()
-
-    def _ensure(self):
-        if self._browser:
-            return True
-        try:
-            from playwright.sync_api import sync_playwright
-        except ImportError:
-            self._log('未安装 playwright,无法嗅探加密视频站。pip install playwright\n')
-            return False
-        try:
-            self._pw = sync_playwright().start()
-            if configure_playwright_browsers():
-                try:
-                    self._browser = self._pw.chromium.launch(headless=True)
-                    self._log('内置 Chromium 已启动，后续嗅探将复用。\n')
-                    return True
-                except Exception as e:
-                    self._log(f'内置 Chromium 启动失败: {e}\n')
-            for channel in ('chrome', 'msedge'):
-                try:
-                    self._browser = self._pw.chromium.launch(
-                        channel=channel, headless=True)
-                    self._log(f'浏览器已启动({channel}),后续嗅探将复用。\n')
-                    return True
-                except Exception:
-                    continue
-            self._log('未找到可用浏览器。\n')
-            self.close()
-            return False
-        except Exception as e:
-            self._log(f'启动浏览器失败: {e}\n')
-            self.close()
-            return False
-
-    def new_page(self):
-        with self._lock:
-            if not self._ensure():
-                return None
-            return self._browser.new_page()
-
-    def close(self):
-        with self._lock:
-            try:
-                if self._browser:
-                    self._browser.close()
-            except Exception:
-                pass
-            try:
-                if self._pw:
-                    self._pw.stop()
-            except Exception:
-                pass
-            self._browser = None
-            self._pw = None
 
 
 class App:
@@ -842,28 +707,45 @@ class App:
                     break
                 self._set_progress(ui - 1, total_urls, f'链接 {ui}/{total_urls}')
                 self._log(f'\n===== 提取 ({ui}/{total_urls}): {url} =====\n')
-                items = self._extract_via_ytdlp(url)
+                items = extract_via_ytdlp(
+                    url,
+                    should_cancel=lambda: self.extract_cancelled,
+                    log=self._log)
                 if self.extract_cancelled:
                     break
                 if not items:
                     self._log('yt-dlp 未识别,改用浏览器嗅探视频源...\n')
                     self._status(f'浏览器嗅探中 ({ui}/{total_urls})...')
-                    items = self._sniff_via_playwright(
-                        url, check_all=check_all, pool=pool, concurrency=concurrency)
+                    profile = self.config.find_profile(url)
+                    items = sniff_via_playwright(
+                        url,
+                        profile=profile,
+                        check_all=check_all,
+                        pool=pool,
+                        concurrency=concurrency,
+                        should_cancel=lambda: self.extract_cancelled,
+                        log=self._log,
+                        status=self._status,
+                        set_progress=self._set_progress)
                 if items:
                     collected.extend(items)
-                    self._log(f'提取到 {len(items)} 个视频。\n')
+                    self._log(f'提取到 {len(items)} 个播放源。\n')
                 elif not self.extract_cancelled:
                     self._log('该链接未提取到视频。\n')
 
             if self.extract_cancelled:
                 self._log('提取已停止。\n')
                 self._status('提取已停止')
-                # 已提取到的仍然展示
                 if collected:
+                    enrich_media_sizes(
+                        collected,
+                        should_cancel=lambda: self.extract_cancelled,
+                        log=self._log,
+                        status=self._status)
+                    select_preferred_sources(collected)
                     self.videos = collected
                     self.q.put(('add_rows', collected))
-                    self._log(f'已保留中途提取到的 {len(collected)} 个视频。\n')
+                    self._log(f'已保留中途提取到的 {len(collected)} 个播放源。\n')
                     threading.Thread(target=self._thumb_worker, daemon=True).start()
                 return
 
@@ -872,11 +754,17 @@ class App:
                 self._status('未提取到视频')
                 return
 
+            enrich_media_sizes(
+                collected,
+                should_cancel=lambda: self.extract_cancelled,
+                log=self._log,
+                status=self._status)
+            select_preferred_sources(collected)
             self.videos = collected
             self.q.put(('add_rows', collected))
             self._set_progress(total_urls, total_urls, '完成')
-            self._status(f'提取到 {len(collected)} 个视频,正在加载封面...')
-            self._log(f'共提取到 {len(collected)} 个视频。\n')
+            self._status(f'提取到 {len(collected)} 个播放源,正在加载封面...')
+            self._log(f'共提取到 {len(collected)} 个播放源。\n')
             threading.Thread(target=self._thumb_worker, daemon=True).start()
         except Exception as e:
             self._log(f'提取出错: {e}\n')
@@ -891,272 +779,10 @@ class App:
                 self.browser_pool = None
             self.q.put(('done', None))
 
-    def _extract_via_ytdlp(self, url):
-        headers = {'Referer': 'https://www.bilibili.com/'} if (
-            'bilibili' in url or 'b23.tv' in url) else None
-        records = extract_metadata(
-            url, headers=headers,
-            should_cancel=lambda: self.extract_cancelled,
-            log=self._log)
-        items = []
-        for record in records:
-            if self.extract_cancelled:
-                break
-            if record.get('_type') == 'playlist':
-                continue
-            items.append({
-                'title': record.get('title') or record.get('id') or '未知',
-                'url': (record.get('webpage_url') or record.get('original_url') or
-                        record.get('url') or url),
-                'thumbnail': self._thumb_url(record),
-                'duration': record.get('duration'),
-                'is_m3u8': False,
-                'is_episode': False,
-                'referer': None,
-            })
-        return items
-    @staticmethod
-    def _thumb_url(v):
-        t = v.get('thumbnail')
-        if t:
-            return t
-        for th in (v.get('thumbnails') or []):
-            if th.get('url'):
-                return th['url']
-        return None
-
-    # ---------- Playwright 嗅探 ----------
-    def _sniff_page(self, url, pool, collect_episodes=True):
-        """打开页面,返回 (标题, 视频流列表, 剧集列表)。剧集列表为 [(集数,url)]。"""
-        if self.extract_cancelled and collect_episodes:
-            return url, [], []
-
-        found = []
-        episodes = []
-        title = url
-        page = None
-        try:
-            page = pool.new_page()
-            if not page:
-                return title, [], []
-            page.on('request', lambda req: self._on_sniff_request(req, found))
-            page.goto(url, timeout=30000, wait_until='domcontentloaded')
-            try:
-                title = page.title() or url
-            except Exception:
-                title = url
-
-            # 智能等待:有流就提前结束,否则等到上限
-            deadline = time.time() + (SNIFF_LOAD_WAIT_MS + SNIFF_PLAY_WAIT_MS + SNIFF_EXTRA_WAIT_MS) / 1000
-            played = False
-            while time.time() < deadline:
-                if self.extract_cancelled:
-                    break
-                if self._pick_streams(found):
-                    # 再稍等一下,可能还有更高清的 master
-                    page.wait_for_timeout(800)
-                    break
-                if not played and time.time() > deadline - (SNIFF_PLAY_WAIT_MS + SNIFF_EXTRA_WAIT_MS) / 1000:
-                    played = True
-                    try:
-                        page.evaluate(
-                            "() => { const v = document.querySelector('video'); if(v){v.muted=true;v.play();}"
-                            " const b = document.querySelector("
-                            "'.plyr__control--overlaid,[class*=play],[class*=Play],button[aria-label*=play i]');"
-                            " if(b) b.click(); }")
-                    except Exception:
-                        pass
-                page.wait_for_timeout(400)
-
-            if collect_episodes and not self.extract_cancelled:
-                episodes = self._extract_episodes(page, url)
-        except Exception as e:
-            self._log(f'浏览器嗅探出错: {e}\n')
-            return title, [], episodes
-        finally:
-            if page:
-                try:
-                    page.close()
-                except Exception:
-                    pass
-
-        streams = self._pick_streams(found)
-        return title, streams, episodes
-
-    def _extract_episodes(self, page, current_url):
-        """按站点规则提取剧集列表,返回 [(集数, url)]。"""
-        rule = self.config.find_rule(current_url)
-        if not rule:
-            return []
-        try:
-            html = page.content()
-        except Exception:
-            return []
-        m = re.match(r'(https?://[^/]+)', current_url)
-        origin = m.group(1) if m else ''
-        vm = re.search(rule.get('url_pattern', ''), current_url)
-        if not vm:
-            return []
-        vid = vm.group(1)
-        max_ep = 0
-        for em in re.finditer(rule.get('episode_pattern', ''), html):
-            try:
-                max_ep = max(max_ep, int(em.group(1)))
-            except Exception:
-                continue
-        if max_ep <= 0:
-            return []
-        return [(ep, rule['url_template'].format(origin=origin, vid=vid, ep=ep))
-                for ep in range(1, max_ep + 1)]
-
-    @staticmethod
-    def _series_title(title):
-        t = title.split('|')[0].strip()
-        t = t.split('-')[0].strip()
-        return t or title
-
-    def _sniff_via_playwright(self, url, check_all=False, pool=None, concurrency=2):
-        own_pool = pool is None
-        if own_pool:
-            pool = BrowserPool(log_fn=self._log)
-        try:
-            title, streams, episodes = self._sniff_page(
-                url, pool, collect_episodes=check_all)
-            if self.extract_cancelled:
-                return []
-
-            # 有多集:多浏览器实例并发嗅探(playwright sync 每线程独立实例)
-            if episodes and len(episodes) > 1:
-                series = self._series_title(title)
-                total = len(episodes)
-                workers = max(1, min(int(concurrency or 1), 4))
-                self._log(f'发现 {total} 集,嗅探视频源(并发={workers})...\n')
-                result = [None] * total
-                done_count = [0]
-                lock = threading.Lock()
-
-                def sniff_batch(batch, worker_pool):
-                    for idx, ep_num, ep_url in batch:
-                        if self.extract_cancelled:
-                            break
-                        _t, _s, _ = self._sniff_page(
-                            ep_url, worker_pool, collect_episodes=False)
-                        item = self._ep_item(series, ep_num, ep_url, _s, url)
-                        with lock:
-                            result[idx] = item
-                            done_count[0] += 1
-                            n = done_count[0]
-                        self._status(f'嗅探剧集 {n}/{total}...')
-                        self._set_progress(n, total, f'{n}/{total}')
-                        self._log(
-                            f'[剧集 {n}/{total}] {series} 第{ep_num}集'
-                            f' -> {"OK" if _s else "失败"}\n')
-
-                jobs = [(i, ep_num, ep_url)
-                        for i, (ep_num, ep_url) in enumerate(episodes)]
-
-                if workers == 1:
-                    sniff_batch(jobs, pool)
-                else:
-                    # 按并发数切分;每个线程自己的 BrowserPool
-                    chunks = [jobs[i::workers] for i in range(workers)]
-                    threads = []
-
-                    def run_chunk(chunk):
-                        wp = BrowserPool(log_fn=self._log)
-                        try:
-                            sniff_batch(chunk, wp)
-                        finally:
-                            wp.close()
-
-                    for ch in chunks:
-                        if not ch:
-                            continue
-                        t = threading.Thread(target=run_chunk, args=(ch,), daemon=True)
-                        threads.append(t)
-                        t.start()
-                    for t in threads:
-                        t.join()
-
-                result = [r for r in result if r is not None]
-                ok = sum(1 for r in result if r.get('is_m3u8'))
-                self._log(f'剧集嗅探完成:{ok}/{len(result)} 集已就绪。\n')
-                return result
-
-            # 单集:返回视频流
-            self._log(f'嗅探到 {len(streams)} 个视频流。\n')
-            result = []
-            for s in streams:
-                result.append({
-                    'title': title,
-                    'url': s,
-                    'thumbnail': None,
-                    'duration': None,
-                    'is_m3u8': '.m3u8' in s.lower(),
-                    'is_episode': False,
-                    'referer': url,
-                })
-            return result
-        finally:
-            if own_pool:
-                pool.close()
-
-    @staticmethod
-    def _ep_item(series, ep_num, ep_url, streams, fallback_referer):
-        if streams:
-            return {
-                'title': f'{series} 第{ep_num}集',
-                'url': streams[0],
-                'thumbnail': None,
-                'duration': None,
-                'is_m3u8': True,
-                'is_episode': False,
-                'referer': ep_url,
-            }
-        return {
-            'title': f'{series} 第{ep_num}集',
-            'url': ep_url,
-            'thumbnail': None,
-            'duration': None,
-            'is_m3u8': False,
-            'is_episode': True,
-            'referer': fallback_referer,
-        }
-
-    @staticmethod
-    def _on_sniff_request(req, found):
-        u = req.url
-        low = u.lower()
-        if any(k in low for k in ('.m3u8', '.mp4', '.flv', '.mpd')):
-            # 过滤明显的广告/追踪小文件
-            if any(k in low for k in ('ads', 'analytics', 'tracking', '.ts')):
-                if '.m3u8' not in low and '.mpd' not in low:
-                    return
-            if u not in found:
-                found.append(u)
-
-    @staticmethod
-    def _pick_streams(urls):
-        seen = []
-        for u in urls:
-            if u not in seen:
-                seen.append(u)
-        m3u8 = [u for u in seen if '.m3u8' in u.lower()]
-        if not m3u8:
-            # 无 m3u8 时返回 mp4/mpd
-            others = [u for u in seen
-                      if any(k in u.lower() for k in ('.mp4', '.mpd', '.flv'))]
-            return others or seen
-        masters = [u for u in m3u8 if 'master' in u.lower()]
-        if masters:
-            return masters
-        return [u for u in m3u8
-                if not any(k in u.lower() for k in ('seg-', 'index-', 'v1-', 'a1-', 'fragment'))]
-
     def _add_row(self, v):
         row = ttk.Frame(self.inner)
         row.pack(fill='x', pady=2)
-        var = tk.BooleanVar(value=True)
+        var = tk.BooleanVar(value=bool(v.get('selected', True)))
         cb = ttk.Checkbutton(row, variable=var, command=self._refresh_count)
         cb.pack(side='left')
         lbl = tk.Label(row, width=30, height=8, bg='#e0e0e0', text='…')
@@ -1172,14 +798,14 @@ class App:
         title_lbl = ttk.Label(info, text=v['title'], anchor='w', justify='left', wraplength=420)
         title_lbl.pack(anchor='w', fill='x')
         title_lbl.bind('<Button-1>', toggle)
+        tag = format_item_tag(v)
         if v.get('is_episode'):
-            tag = '剧集(下载时嗅探)'
             tag_color = '#e67e00'
+        elif v.get('filesize'):
+            tag_color = '#00aa00'
         elif v.get('is_m3u8'):
-            tag = 'm3u8 直链就绪'
             tag_color = '#00aa00'
         else:
-            tag = fmt_duration(v.get('duration')) or '视频'
             tag_color = '#888'
         ttk.Label(info, text=tag, foreground=tag_color).pack(anchor='w')
         status_label = ttk.Label(info, text='', foreground='#0066cc')
@@ -1226,7 +852,7 @@ class App:
         """并行加载封面,最多 6 线程。"""
         tasks = [(i, v.get('thumbnail')) for i, v in enumerate(self.videos) if v.get('thumbnail')]
         if not tasks:
-            self._status(f'提取到 {len(self.videos)} 个视频')
+            self._status(f'提取到 {len(self.videos)} 个播放源')
             return
 
         def fetch_one(item):
@@ -1252,7 +878,7 @@ class App:
                 if jpeg:
                     self.q.put(('thumb_bytes', (i, jpeg)))
                 if done == len(tasks):
-                    self._status(f'提取到 {len(self.videos)} 个视频')
+                    self._status(f'提取到 {len(self.videos)} 个播放源')
 
 
     # ---------- 下载 ----------
@@ -1487,6 +1113,16 @@ class App:
         return self._run_download(url, options, out_dir, row_idx)
 
     def _download_m3u8(self, url, title, referer, out_dir, ffmpeg, row_idx=None):
+        headers = {'User-Agent': UA}
+        if referer:
+            headers['Referer'] = referer
+            # 部分 CDN 还校验 Origin
+            try:
+                origin_match = re.match(r'(https?://[^/]+)', referer)
+                if origin_match:
+                    headers['Origin'] = origin_match.group(1)
+            except Exception:
+                pass
         options = {
             'ffmpeg_location': ffmpeg,
             'retries': 5,
@@ -1495,10 +1131,10 @@ class App:
             'merge_output_format': 'mp4',
             'concurrent_fragment_downloads': 8,
             'outtmpl': os.path.join(out_dir, safe_name(title) + '.%(ext)s'),
+            'http_headers': headers,
         }
-        if referer:
-            options['http_headers'] = {'Referer': referer}
         return self._run_download(url, options, out_dir, row_idx)
+
     def _download_episode(self, r, out_dir, ffmpeg, row_idx=None, pool=None):
         """下载剧集条目:先嗅探该集的 m3u8,再下载。"""
         url = r['url']
@@ -1507,14 +1143,20 @@ class App:
         if own:
             pool = BrowserPool(log_fn=self._log)
         try:
-            _title, streams, _ = self._sniff_page(url, pool, collect_episodes=False)
+            profile = self.config.find_profile(url)
+            _title, streams, _ = sniff_page(
+                url, pool, profile,
+                collect_episodes=False,
+                should_cancel=lambda: self.extract_cancelled or self.cancelled,
+                log=self._log)
         finally:
             if own:
                 pool.close()
-        if not streams:
+        stream_url = first_stream_url(streams)
+        if not stream_url:
             self._log('嗅探视频源失败。\n')
             return None
-        return self._download_m3u8(streams[0], r['title'], url, out_dir, ffmpeg, row_idx)
+        return self._download_m3u8(stream_url, r['title'], url, out_dir, ffmpeg, row_idx)
 
     def _run_download(self, url, options, out_dir, row_idx=None):
         """执行下载任务，支持暂停、取消和断点续传。"""
@@ -1610,12 +1252,17 @@ class ConfigWindow(tk.Toplevel):
         ('episode_pattern', '集数正则(总集数=分组1)'),
         ('url_template', 'URL 模板({origin}/{vid}/{ep})'),
     ]
+    SNIFF_FIELDS = [
+        ('wait_cloudflare', '等待 Cloudflare(是/否)'),
+        ('play_selectors', '播放按钮选择器(逗号分隔)'),
+        ('title_strip_patterns', '标题剔除词(逗号分隔)'),
+    ]
 
     def __init__(self, master, config):
         super().__init__(master)
         self.config = config
         self.title('规则配置')
-        self.geometry('760x600')
+        self.geometry('760x720')
         self.resizable(False, False)
         self.transient(master)
         self.grab_set()
@@ -1626,7 +1273,7 @@ class ConfigWindow(tk.Toplevel):
         ttk.Label(self, text='站点规则列表(点击选中后编辑下方表单):').pack(
             anchor='w', padx=12, pady=(12, 2))
         cols = ('name', 'domain')
-        self.tree = ttk.Treeview(self, columns=cols, show='headings', height=9)
+        self.tree = ttk.Treeview(self, columns=cols, show='headings', height=8)
         self.tree.heading('name', text='站点名称')
         self.tree.heading('domain', text='域名关键词')
         self.tree.column('name', width=160)
@@ -1637,7 +1284,8 @@ class ConfigWindow(tk.Toplevel):
         form = ttk.Frame(self)
         form.pack(fill='x', padx=12, pady=10)
         self.vars = {}
-        for i, (key, label) in enumerate(self.FIELDS):
+        rows = list(self.FIELDS) + list(self.SNIFF_FIELDS)
+        for i, (key, label) in enumerate(rows):
             ttk.Label(form, text=label + ':').grid(row=i, column=0, sticky='e', pady=4)
             var = tk.StringVar()
             ttk.Entry(form, textvariable=var, width=62).grid(row=i, column=1, sticky='w', padx=8)
@@ -1653,12 +1301,22 @@ class ConfigWindow(tk.Toplevel):
         ttk.Label(
             self,
             text='说明:\n'
+                 '· 通用嗅探始终生效(听请求/扫 HTML/点常见播放器)。这里只填站点差异。\n'
                  '· url_pattern —— 正则,从视频页链接提取「视频ID(分组1)」和「当前集数(分组2)」\n'
                  '· episode_pattern —— 正则,从页面 HTML 提取「总集数(分组1)」\n'
                  '· url_template —— 每集链接模板,{origin}=域名,{vid}=视频ID,{ep}=集数\n'
-                 '· 新增站点时照 olevod 那一行填即可',
+                 '· 复杂钩子(如 switchSource)请直接改用户目录中的 rules.json,保存时不会覆盖 hooks',
             foreground='#888', justify='left', wraplength=720,
         ).pack(anchor='w', padx=12, pady=8)
+
+    def _sniff_value(self, rule, key):
+        sniff = rule.get('sniff') if isinstance(rule.get('sniff'), dict) else {}
+        value = sniff.get(key, '')
+        if isinstance(value, bool):
+            return '是' if value else '否'
+        if isinstance(value, list):
+            return ', '.join(str(item) for item in value)
+        return '' if value is None else str(value)
 
     def _refresh_list(self):
         for i in self.tree.get_children():
@@ -1675,9 +1333,11 @@ class ConfigWindow(tk.Toplevel):
         r = self.config.rules[idx]
         for key, _ in self.FIELDS:
             self.vars[key].set(r.get(key, ''))
+        for key, _ in self.SNIFF_FIELDS:
+            self.vars[key].set(self._sniff_value(r, key))
 
     def _new(self):
-        for key, _ in self.FIELDS:
+        for key in self.vars:
             self.vars[key].set('')
         self.tree.selection_remove(self.tree.selection())
 
@@ -1687,6 +1347,31 @@ class ConfigWindow(tk.Toplevel):
             messagebox.showwarning('提示', '站点名称和域名关键词不能为空')
             return
         sel = self.tree.selection()
+        existing = dict(self.config.rules[int(sel[0])]) if sel else {}
+        sniff = dict(existing.get('sniff') or {})
+        wait_text = self.vars['wait_cloudflare'].get().strip()
+        if wait_text:
+            sniff['wait_cloudflare'] = wait_text in ('是', 'true', 'True', '1', 'yes', 'on')
+        elif 'wait_cloudflare' in sniff and not wait_text:
+            sniff.pop('wait_cloudflare', None)
+        selectors = self.vars['play_selectors'].get().strip()
+        if selectors:
+            sniff['play_selectors'] = [part.strip() for part in selectors.split(',') if part.strip()]
+        elif 'play_selectors' in sniff:
+            sniff.pop('play_selectors', None)
+        patterns = self.vars['title_strip_patterns'].get().strip()
+        if patterns:
+            sniff['title_strip_patterns'] = [
+                part.strip() for part in patterns.split(',') if part.strip()
+            ]
+        elif 'title_strip_patterns' in sniff:
+            sniff.pop('title_strip_patterns', None)
+        if sniff:
+            rule['sniff'] = sniff
+        elif existing.get('sniff'):
+            rule['sniff'] = existing['sniff']
+        if existing.get('domains') and 'domains' not in rule:
+            rule['domains'] = existing['domains']
         if sel:
             self.config.rules[int(sel[0])] = rule
         else:

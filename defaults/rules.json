@@ -1,4 +1,4 @@
-﻿{
+{
   "rules": [
     {
       "name": "olevod",
@@ -6,6 +6,54 @@
       "url_pattern": "/player/vod/(.+)-(\\d+)\\.html",
       "episode_pattern": "title=\"第(\\d+)集\"",
       "url_template": "{origin}/player/vod/{vid}-{ep}.html"
+    },
+    {
+      "name": "ddys",
+      "domain": "ddys",
+      "domains": [
+        "ddys.pro",
+        "ddys.art",
+        "ddys.mov"
+      ],
+      "sniff": {
+        "goto_timeout_ms": 60000,
+        "load_wait_ms": 12000,
+        "play_wait_ms": 5000,
+        "extra_wait_ms": 4000,
+        "wait_cloudflare": true,
+        "scan_iframes": true,
+        "play_selectors": [
+          "#player-cover",
+          ".dplayer-play-icon",
+          ".player-cover"
+        ],
+        "title_strip_patterns": [
+          "免费在线观看",
+          "在线观看",
+          "高清网盘下载",
+          "网盘下载"
+        ],
+        "hooks": [
+          {
+            "type": "onclick_fn",
+            "name": "switchSource",
+            "url_arg": 1,
+            "label_from": "text"
+          },
+          {
+            "type": "js_global",
+            "path": "lastSource",
+            "url_key": "url",
+            "label_keys": [
+              "name",
+              "quality"
+            ]
+          },
+          {
+            "type": "css_src"
+          }
+        ]
+      }
     }
   ]
 }
