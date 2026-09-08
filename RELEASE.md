@@ -1,6 +1,8 @@
 # 发布安装包
 
-安装包体积较大（内置 Chromium、FFmpeg 与 Python 运行时），不得提交到 Git 历史。代码仓库只保存构建脚本和发布说明；Windows 安装程序、DMG 与便携 ZIP 均作为 Gitee Release 附件上传。
+安装包体积较大（内置 Chromium、FFmpeg 与 Python 运行时），不得提交到 Git 历史。代码仓库只保存构建脚本和发布说明；安装包作为 Release 附件上传。
+
+当前 GitHub Actions 只构建 **Windows** 安装程序和便携 ZIP。macOS DMG/ZIP 需要在对应 Mac 上本地构建后再手动上传。
 
 ## 1. 原生构建
 
@@ -8,7 +10,7 @@
 
 ```bash
 python -m pip install -r requirements.txt
-python packaging/build.py --version 0.1.0
+python packaging/build.py --version 0.2.0
 ```
 
 构建完成后检查以下目录：
@@ -18,12 +20,13 @@ python packaging/build.py --version 0.1.0
 
 ZIP 创建成功后，构建脚本会删除未压缩的 PyInstaller 应用目录；不要把 `dist/` 或 `release/` 中的大文件执行 `git add`。
 
-## 2. 创建 Gitee Release
+## 2. 创建 Release
 
-1. 推送对应版本标签，例如 `v0.1.0`。
-2. 在 Gitee 仓库页面创建同名 Release。
-3. 上传 Windows 安装程序与 Windows ZIP；从 Intel Mac 和 Apple Silicon Mac 构建机上传各自的 DMG 和 ZIP。
-4. 在 Release 描述中注明系统、CPU 架构、文件哈希及未签名应用的首次启动说明。
+1. 推送对应版本标签，例如 `v0.2.0`。
+2. GitHub：推送 `v*` 标签后，Actions 会构建 Windows 包并挂到同名 Release。
+3. Gitee：在仓库页面创建同名 Release，上传 Windows 安装程序与 Windows ZIP。
+4. 如需 macOS，在 Intel Mac / Apple Silicon Mac 上本地构建后手动上传 DMG 和 ZIP。
+5. 在 Release 描述中注明系统、CPU 架构、文件哈希及未签名应用的首次启动说明。
 
 ## 3. 发布前验证
 
