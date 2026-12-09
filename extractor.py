@@ -203,6 +203,7 @@ def sniff_via_playwright(
     *,
     profile=None,
     check_all=False,
+    start_after_current=False,
     pool=None,
     concurrency=2,
     should_cancel=None,
@@ -231,6 +232,18 @@ def sniff_via_playwright(
             return []
 
         if episodes and len(episodes) > 1:
+            if start_after_current:
+                try:
+                    current_match = re.search(profile.url_pattern, url or '')
+                    current_ep = int(current_match.group(2)) if current_match else 0
+                except (AttributeError, IndexError, TypeError, ValueError, re.error):
+                    current_ep = 0
+                if current_ep > 0:
+                    episodes = [(ep_num, ep_url) for ep_num, ep_url in episodes if ep_num >= current_ep]
+                    log(f'从当前输入集数开始:跳过第1-{current_ep - 1}集,剩余 {len(episodes)} 集。\n')
+            if not episodes:
+                log('当前输入集数及之后没有可提取的剧集。\n')
+                return []
             series = series_title(title)
             total = len(episodes)
             workers = max(1, min(int(concurrency or 1), 4))

@@ -135,6 +135,7 @@ class App:
             self.out_dir_var.set(s['out_dir'])
         self.audio_var.set(bool(s.get('audio', False)))
         self.check_all_eps_var.set(bool(s.get('check_all_eps', False)))
+        self.start_after_current_var.set(bool(s.get('start_after_current', False)))
         if s.get('duration') is not None:
             self.duration_var.set(str(s.get('duration') or ''))
         self.skip_exist_var.set(bool(s.get('skip_exist', True)))
@@ -150,6 +151,7 @@ class App:
             'out_dir': self.out_dir_var.get().strip(),
             'audio': self.audio_var.get(),
             'check_all_eps': self.check_all_eps_var.get(),
+            'start_after_current': self.start_after_current_var.get(),
             'duration': self.duration_var.get().strip(),
             'skip_exist': self.skip_exist_var.get(),
             'sniff_concurrency': self.concurrency_var.get().strip() or '2',
@@ -232,6 +234,10 @@ class App:
         self.check_all_eps_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(opt, text='检查所有集数', variable=self.check_all_eps_var).pack(
             side='left', padx=(12, 0))
+        self.start_after_current_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            opt, text='从当前输入集数开始', variable=self.start_after_current_var
+        ).pack(side='left', padx=(12, 0))
         self.skip_exist_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opt, text='跳过已存在', variable=self.skip_exist_var).pack(
             side='left', padx=(12, 0))
@@ -674,18 +680,20 @@ class App:
         self._set_progress(0, 1, '')
         self._status('正在提取视频列表...')
         self._save_settings()
-        check_all = self.check_all_eps_var.get()
+        start_after_current = self.start_after_current_var.get()
+        # 该选项本身需要枚举剧集列表,因此自动启用“检查所有集数”流程。
+        check_all = self.check_all_eps_var.get() or start_after_current
         try:
             concurrency = max(1, min(4, int(self.concurrency_var.get().strip() or '2')))
         except ValueError:
             concurrency = 2
         threading.Thread(
             target=self._extract_worker,
-            args=(urls, check_all, concurrency),
+            args=(urls, check_all, concurrency, start_after_current),
             daemon=True,
         ).start()
 
-    def _extract_worker(self, urls, check_all=False, concurrency=2):
+    def _extract_worker(self, urls, check_all=False, concurrency=2, start_after_current=False):
         pool = None
         try:
             ffmpeg = find_ffmpeg()
@@ -721,6 +729,7 @@ class App:
                         url,
                         profile=profile,
                         check_all=check_all,
+                        start_after_current=start_after_current,
                         pool=pool,
                         concurrency=concurrency,
                         should_cancel=lambda: self.extract_cancelled,
