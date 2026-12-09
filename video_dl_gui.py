@@ -160,12 +160,6 @@ class App:
             return
         self._closing = True
         self.extract_cancelled = True
-        if self._poll_after_id is not None:
-            try:
-                self.root.after_cancel(self._poll_after_id)
-            except tk.TclError:
-                pass
-            self._poll_after_id = None
         self.status_var.set('正在关闭：等待下载停止并保存队列…')
         self.download_entry_var.set('正在停止下载并保存队列…')
         self.root.title('视频下载工具 · 正在关闭')
@@ -419,8 +413,7 @@ class App:
                         self._set_idle_buttons()
         except queue.Empty:
             pass
-        if not self._closing:
-            self._poll_after_id = self.root.after(100, self._poll)
+        self._poll_after_id = self.root.after(100, self._poll)
 
     def _clear_rows_ui(self):
         for r in self.rows:

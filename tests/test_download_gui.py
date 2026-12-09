@@ -115,6 +115,18 @@ class DownloadGuiTests(unittest.TestCase):
         app._open_download_list()
         self.assertEqual(len(app.download_tree.get_children()), 2)
 
+    def test_close_waits_for_queue_and_destroys_window(self):
+        app = self.app
+        app._add_row(self.item('关闭时未完成', 'https://example.test/close.mp4'))
+        app._on_download()
+        self.pump(lambda: self.entered.is_set())
+        with patch.object(self.root, 'destroy') as destroy:
+            app._on_close()
+            self.pump(lambda: destroy.called)
+            destroy.assert_called_once()
+        self.assertEqual(app.download_manager.snapshot()[0]['state'], 'paused')
+        self.assertEqual(self.errors, [])
+
     def test_restart_restores_paused_without_autostart(self):
         app = self.app
         app._add_row(self.item('未完成', 'https://example.test/one.mp4'))
