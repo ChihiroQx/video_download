@@ -4,8 +4,8 @@
 流程:
     1. 输入链接 -> 点「提取」
     2. 展示视频列表(封面 + 标题 + 时长,可勾选)
-    3. 勾选要下载的视频 -> 点「下载所选」
-    4. 下载中可用「暂停 / 继续 / 取消」
+    3. 勾选要下载的视频 -> 加入下载队列
+    4. 打开独立下载列表查看进度、速度并管理任务
 
 双引擎:
     - 主流站:yt-dlp 直接解析
@@ -21,11 +21,8 @@
 import io
 import os
 import queue
-import re
 import shutil
-import subprocess
 import threading
-import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
@@ -46,15 +43,13 @@ from app_runtime import (
     seed_user_file,
     user_data_path,
 )
-from download_engine import DownloadCancelled, DownloadPaused, download_video
+from download_queue import DownloadQueue
 from extractor import enrich_media_sizes, extract_via_ytdlp, sniff_via_playwright
 from site_rules import RuleConfig, load_json, save_json
-from sniffer import BrowserPool, sniff_page
+from sniffer import BrowserPool
 from stream_utils import (
     DEFAULT_UA as UA,
-    first_stream_url,
     fmt_bytes,
-    fmt_duration,
     format_item_tag,
     select_preferred_sources,
 )
@@ -95,10 +90,6 @@ def check_dependencies():
     return missing
 
 
-def safe_name(s):
-    return re.sub(r'[\\/:*?"<>|\r\n]+', '_', str(s)).strip()[:120]
-
-
 class App:
     def __init__(self, root):
         self.root = root
@@ -106,15 +97,17 @@ class App:
         self.videos = []
         self.rows = []
         self.thumb_refs = []
-        self.paused = False             # 全局/当前任务暂停
-        self.cancelled = False          # 全局取消整批
-        self.extract_cancelled = False  # 提取取消
-        self.busy = False               # 提取或下载进行中
-        self.current_proc = None
-        self.current_row_idx = None
+        self.extract_cancelled = False
+        self.busy = False  # 只表示提取状态
         self.browser_pool = None
-        self._dl_queue = []             # 批量队列中追加的 row_idx
-        self._dl_active = False         # 下载线程是否在跑
+        self.download_tasks = []
+        self.download_window = None
+        self.download_tree = None
+        self.download_manager = None
+        self.download_path = str(user_data_path('download_queue.json'))
+        self._closing = False
+        self._download_error = None
+        self._generation = 0
         ensure_user_data_dir()
         migrate_legacy_data()
         seed_user_file('rules.json')
@@ -123,10 +116,13 @@ class App:
         root.title('视频下载工具')
         root.geometry(self.settings.get('geometry', '980x820'))
         root.minsize(780, 620)
+        self.download_entry_var = tk.StringVar(value='下载列表 · 0 项')
+        self._poll_after_id = None
         self._build_ui()
         self._apply_settings()
+        self._load_download_tasks()
         root.protocol('WM_DELETE_WINDOW', self._on_close)
-        root.after(100, self._poll)
+        self._poll_after_id = root.after(100, self._poll)
 
     # ---------- 设置持久化 ----------
     def _apply_settings(self):
@@ -160,23 +156,34 @@ class App:
         self.settings = data
 
     def _on_close(self):
+        if self._closing:
+            return
+        self._closing = True
         self.extract_cancelled = True
-        self.cancelled = True
-        for r in self.rows:
-            r['cancelled'] = True
-            r['paused'] = False
-        if self.current_proc and self.current_proc.poll() is None:
+        if self._poll_after_id is not None:
             try:
-                self.current_proc.kill()
-            except Exception:
+                self.root.after_cancel(self._poll_after_id)
+            except tk.TclError:
                 pass
-        self._save_settings()
-        if self.browser_pool:
+            self._poll_after_id = None
+        self.status_var.set('正在关闭：等待下载停止并保存队列…')
+        self.download_entry_var.set('正在停止下载并保存队列…')
+        self.root.title('视频下载工具 · 正在关闭')
+        self.extract_btn.configure(state='disabled')
+        self.dl_btn.configure(state='disabled')
+        try:
+            self._save_settings()
+        except Exception as error:
+            messagebox.showerror('保存设置失败', str(error), parent=self.root)
+        def close():
+            errors = []
             try:
-                self.browser_pool.close()
-            except Exception:
-                pass
-        self.root.destroy()
+                if self.download_manager:
+                    self.download_manager.close()
+            except Exception as error:
+                errors.append(str(error))
+            self.q.put(('closed', errors))
+        threading.Thread(target=close, daemon=True).start()
 
     # ---------- 界面 ----------
     def _build_ui(self):
@@ -197,11 +204,14 @@ class App:
         self.extract_cancel_btn = ttk.Button(
             top_btns, text='停止提取', command=self._on_extract_cancel, state='disabled')
         self.extract_cancel_btn.pack(side='left', padx=3)
+        self.download_entry_btn = ttk.Button(
+            top_btns, textvariable=self.download_entry_var, command=self._open_download_list)
+        self.download_entry_btn.pack(side='left', padx=3)
         ttk.Button(top_btns, text='规则配置', command=self._open_config).pack(side='left', padx=3)
 
         list_head = ttk.Frame(self.root)
         list_head.pack(fill='x', padx=12, pady=(6, 2))
-        ttk.Label(list_head, text='可下载视频(勾选要下载的):').pack(side='left')
+        ttk.Label(list_head, text='嗅探结果(勾选后加入下载列表):').pack(side='left')
         self.count_var = tk.StringVar(value='')
         ttk.Label(list_head, textvariable=self.count_var, foreground='#0066cc').pack(
             side='left', padx=8)
@@ -256,14 +266,8 @@ class App:
 
         btns = ttk.Frame(self.root)
         btns.pack(pady=6)
-        self.dl_btn = ttk.Button(btns, text='下载所选', command=self._on_download)
+        self.dl_btn = ttk.Button(btns, text='加入下载队列', command=self._on_download)
         self.dl_btn.pack(side='left', padx=3)
-        self.pause_btn = ttk.Button(btns, text='暂停', command=self._on_pause, state='disabled')
-        self.pause_btn.pack(side='left', padx=3)
-        self.resume_btn = ttk.Button(btns, text='继续', command=self._on_resume, state='disabled')
-        self.resume_btn.pack(side='left', padx=3)
-        self.cancel_btn = ttk.Button(btns, text='取消', command=self._on_cancel, state='disabled')
-        self.cancel_btn.pack(side='left', padx=3)
 
         # 总进度条
         prog = ttk.Frame(self.root)
@@ -308,7 +312,7 @@ class App:
         self.log.configure(state='disabled')
 
     def _browse(self):
-        d = filedialog.askdirectory(initialdir=self.out_dir_var.get() or DEFAULT_DIR)
+        d = filedialog.askdirectory(initialdir=self.out_dir_var.get() or default_output_dir())
         if d:
             self.out_dir_var.set(d)
             self._save_settings()
@@ -348,15 +352,12 @@ class App:
     def _status(self, text):
         self.q.put(('status', text))
 
-    def _set_row_status(self, index, text, color='#0066cc'):
-        self.q.put(('row_status', (index, text, color)))
-
     def _set_progress(self, value, maximum=100, label=''):
         self.q.put(('progress', (value, maximum, label)))
 
     def _poll(self):
         try:
-            while True:
+            for _ in range(200):
                 kind, data = self.q.get_nowait()
                 if kind == 'log':
                     self.log.configure(state='normal')
@@ -368,7 +369,8 @@ class App:
                     self.log.see(tk.END)
                     self.log.configure(state='disabled')
                 elif kind == 'status':
-                    self.status_var.set(data)
+                    if not self._closing:
+                        self.status_var.set(data)
                 elif kind == 'add_rows':
                     for v in data:
                         self._add_row(v)
@@ -376,12 +378,16 @@ class App:
                 elif kind == 'clear_rows':
                     self._clear_rows_ui()
                 elif kind == 'thumb':
-                    idx, photo = data
+                    generation, idx, photo = data
+                    if generation != self._generation:
+                        continue
                     if 0 <= idx < len(self.rows):
                         self.rows[idx]['thumb_label'].configure(image=photo, text='')
                     self.thumb_refs.append(photo)
                 elif kind == 'thumb_bytes':
-                    idx, jpeg = data
+                    generation, idx, jpeg = data
+                    if generation != self._generation:
+                        continue
                     try:
                         img = Image.open(io.BytesIO(jpeg))
                         photo = ImageTk.PhotoImage(img)
@@ -390,34 +396,31 @@ class App:
                         self.thumb_refs.append(photo)
                     except Exception:
                         pass
-                elif kind == 'row_status':
-                    idx, text, color = data
-                    if 0 <= idx < len(self.rows):
-                        self.rows[idx]['status_label'].configure(text=text, foreground=color)
-                elif kind == 'row_controls':
-                    idx, state = data
-                    if 0 <= idx < len(self.rows):
-                        self._apply_row_controls(idx, state)
                 elif kind == 'progress':
                     value, maximum, label = data
                     self.progress.configure(maximum=max(maximum, 1), value=value)
                     self.progress_label.configure(text=label)
-                elif kind == 'global_dl_btns':
-                    if data == 'running':
-                        self.pause_btn.configure(state='normal')
-                        self.resume_btn.configure(state='disabled')
-                        self.cancel_btn.configure(state='normal')
-                    elif data == 'paused':
-                        self.pause_btn.configure(state='disabled')
-                        self.resume_btn.configure(state='normal')
-                        self.cancel_btn.configure(state='normal')
+                elif kind == 'download_change':
+                    self._refresh_download_ui(data)
+                elif kind == 'download_log':
+                    self._log(data)
+                    if '保存队列失败' in data or '加载队列失败' in data:
+                        self._show_download_error(data)
+                elif kind == 'download_error':
+                    self._show_download_error(data)
+                elif kind == 'closed':
+                    if data:
+                        messagebox.showerror('关闭时发生错误', '\n'.join(data), parent=self.root)
+                    self.root.destroy()
+                    return
                 elif kind == 'done':
                     self.busy = False
-                    self._dl_active = False
-                    self._set_idle_buttons()
+                    if not self._closing:
+                        self._set_idle_buttons()
         except queue.Empty:
             pass
-        self.root.after(100, self._poll)
+        if not self._closing:
+            self._poll_after_id = self.root.after(100, self._poll)
 
     def _clear_rows_ui(self):
         for r in self.rows:
@@ -443,221 +446,20 @@ class App:
         self.extract_btn.configure(state='normal')
         self.extract_cancel_btn.configure(state='disabled')
         self.dl_btn.configure(state='normal')
-        self.pause_btn.configure(state='disabled')
-        self.resume_btn.configure(state='disabled')
-        self.cancel_btn.configure(state='disabled')
-        for i, r in enumerate(self.rows):
-            st = r.get('ui_state', 'idle')
-            if st in ('idle', 'done', 'failed', 'cancelled', 'skipped'):
-                self._apply_row_controls(i, st if st != 'idle' else 'idle')
-            elif st == 'locked':
-                self._apply_row_controls(i, 'idle')
 
     def _set_extracting_buttons(self):
         self.extract_btn.configure(state='disabled')
         self.extract_cancel_btn.configure(state='normal')
-        self.dl_btn.configure(state='disabled')
-        self.pause_btn.configure(state='disabled')
-        self.resume_btn.configure(state='disabled')
-        self.cancel_btn.configure(state='disabled')
-        for i in range(len(self.rows)):
-            self._apply_row_controls(i, 'locked')
-
-    def _set_downloading_buttons(self):
-        self.extract_btn.configure(state='disabled')
-        self.extract_cancel_btn.configure(state='disabled')
-        self.dl_btn.configure(state='disabled')
-        self.pause_btn.configure(state='normal')
-        self.resume_btn.configure(state='disabled')
-        self.cancel_btn.configure(state='normal')
-
-    # ---------- 行级控件状态 ----------
-    def _set_row_controls(self, index, state):
-        """线程安全投递。state: idle/waiting/running/paused/done/failed/cancelled/skipped/locked"""
-        self.q.put(('row_controls', (index, state)))
-
-    def _apply_row_controls(self, index, state):
-        if not (0 <= index < len(self.rows)):
-            return
-        r = self.rows[index]
-        r['ui_state'] = state
-        btns = r.get('btns') or {}
-        if not btns:
-            return
-
-        def set_state(name, enabled):
-            b = btns.get(name)
-            if b is not None:
-                b.configure(state='normal' if enabled else 'disabled')
-
-        for n in ('dl', 'pause', 'resume', 'cancel'):
-            set_state(n, False)
-
-        if state == 'idle':
-            set_state('dl', True)
-        elif state == 'waiting':
-            set_state('cancel', True)
-        elif state == 'running':
-            set_state('pause', True)
-            set_state('cancel', True)
-        elif state == 'paused':
-            set_state('resume', True)
-            set_state('cancel', True)
-        elif state in ('done', 'failed', 'cancelled', 'skipped'):
-            set_state('dl', True)
-        elif state == 'locked':
-            pass
-        else:
-            set_state('dl', True)
-
-    # ---------- 全局暂停/继续/取消 ----------
-    def _on_pause(self):
-        self.paused = True
-        idx = self.current_row_idx
-        if idx is not None and 0 <= idx < len(self.rows):
-            self.rows[idx]['paused'] = True
-        if self.current_proc and self.current_proc.poll() is None:
-            try:
-                self.current_proc.terminate()
-            except Exception:
-                pass
-        self.pause_btn.configure(state='disabled')
-        self.resume_btn.configure(state='normal')
-        if idx is not None:
-            self._set_row_status(idx, '已暂停', '#e67e00')
-            self._set_row_controls(idx, 'paused')
-        self._status('暂停中...')
-
-    def _on_resume(self):
-        self.paused = False
-        idx = self.current_row_idx
-        if idx is not None and 0 <= idx < len(self.rows):
-            self.rows[idx]['paused'] = False
-        self.pause_btn.configure(state='normal')
-        self.resume_btn.configure(state='disabled')
-        if idx is not None:
-            self._set_row_status(idx, '下载中', '#0066cc')
-            self._set_row_controls(idx, 'running')
-        self._status('继续下载...')
-
-    def _on_cancel(self):
-        self.cancelled = True
-        for i, r in enumerate(self.rows):
-            if r.get('ui_state') in ('waiting', 'running', 'paused'):
-                r['cancelled'] = True
-                r['paused'] = False
-        if self.current_proc and self.current_proc.poll() is None:
-            try:
-                self.current_proc.kill()
-            except Exception:
-                pass
-        self._status('取消中...')
 
     def _on_extract_cancel(self):
         self.extract_cancelled = True
         self._status('正在停止提取...')
         self._log('用户停止提取。\n')
 
-    def _wait_resume(self, row=None):
-        """等待全局或单行暂停结束。"""
-        while not self.cancelled:
-            row_paused = bool(row and row.get('paused'))
-            row_cancelled = bool(row and row.get('cancelled'))
-            if row_cancelled:
-                break
-            if not self.paused and not row_paused:
-                break
-            self._status('已暂停,点击「继续」恢复...')
-            time.sleep(0.3)
-
-    # ---------- 单行控制 ----------
-    def _on_row_download(self, idx):
-        if not (0 <= idx < len(self.rows)):
-            return
-        if self.busy and not self._dl_active:
-            messagebox.showinfo('提示', '当前正在提取,请稍候')
-            return
-        r = self.rows[idx]
-        if r.get('ui_state') in ('waiting', 'running', 'paused'):
-            return
-        out_dir = self.out_dir_var.get().strip() or DEFAULT_DIR
-        want_audio = self.audio_var.get()
-        dur = self.duration_var.get().strip()
-        duration = int(dur) if dur.isdigit() else None
-        skip_exist = self.skip_exist_var.get()
-        self._save_settings()
-
-        r['cancelled'] = False
-        r['paused'] = False
-        self._set_row_status(idx, '等待中', '#888')
-        self._set_row_controls(idx, 'waiting')
-
-        if self._dl_active:
-            if idx not in self._dl_queue and idx != self.current_row_idx:
-                self._dl_queue.append(idx)
-            self._status(f'已加入队列(队中 {len(self._dl_queue)} 项)')
-            return
-
-        self._start_download_session([(idx, r)], out_dir, want_audio, duration, skip_exist)
-
-    def _on_row_pause(self, idx):
-        if not (0 <= idx < len(self.rows)):
-            return
-        if self.current_row_idx != idx:
-            return
-        self.rows[idx]['paused'] = True
-        self.paused = True
-        if self.current_proc and self.current_proc.poll() is None:
-            try:
-                self.current_proc.terminate()
-            except Exception:
-                pass
-        self.pause_btn.configure(state='disabled')
-        self.resume_btn.configure(state='normal')
-        self._set_row_status(idx, '已暂停', '#e67e00')
-        self._set_row_controls(idx, 'paused')
-        self._status(f'已暂停: {self.rows[idx]["title"][:40]}')
-
-    def _on_row_resume(self, idx):
-        if not (0 <= idx < len(self.rows)):
-            return
-        if self.current_row_idx != idx:
-            return
-        self.rows[idx]['paused'] = False
-        self.paused = False
-        self.pause_btn.configure(state='normal')
-        self.resume_btn.configure(state='disabled')
-        self._set_row_status(idx, '下载中', '#0066cc')
-        self._set_row_controls(idx, 'running')
-        self._status(f'继续: {self.rows[idx]["title"][:40]}')
-
-    def _on_row_cancel(self, idx):
-        if not (0 <= idx < len(self.rows)):
-            return
-        r = self.rows[idx]
-        r['cancelled'] = True
-        r['paused'] = False
-        if idx in self._dl_queue and self.current_row_idx != idx:
-            try:
-                self._dl_queue.remove(idx)
-            except ValueError:
-                pass
-            self._set_row_status(idx, '已取消', '#999')
-            self._set_row_controls(idx, 'cancelled')
-            self._log(f'已从队列取消: {r["title"]}\n')
-            return
-        if self.current_row_idx == idx:
-            if self.current_proc and self.current_proc.poll() is None:
-                try:
-                    self.current_proc.kill()
-                except Exception:
-                    pass
-            self._status('正在取消当前项...')
-        elif r.get('ui_state') == 'waiting':
-            self._set_row_status(idx, '已取消', '#999')
-            self._set_row_controls(idx, 'cancelled')
 
     def _on_extract(self):
+        if self._closing:
+            return
         if self.busy:
             messagebox.showinfo('提示', '当前有任务进行中,请先完成或取消')
             return
@@ -673,13 +475,20 @@ class App:
         if not urls:
             messagebox.showwarning('提示', '请先输入至少一个视频链接')
             return
+        self._generation += 1
         self._clear_rows_ui()
         self.extract_cancelled = False
         self.busy = True
         self._set_extracting_buttons()
         self._set_progress(0, 1, '')
         self._status('正在提取视频列表...')
-        self._save_settings()
+        try:
+            self._save_settings()
+        except Exception as error:
+            self.busy = False
+            self._set_idle_buttons()
+            messagebox.showerror('保存设置失败', str(error), parent=self.root)
+            return
         start_after_current = self.start_after_current_var.get()
         # 该选项本身需要枚举剧集列表,因此自动启用“检查所有集数”流程。
         check_all = self.check_all_eps_var.get() or start_after_current
@@ -694,6 +503,7 @@ class App:
         ).start()
 
     def _extract_worker(self, urls, check_all=False, concurrency=2, start_after_current=False):
+        generation = self._generation
         pool = None
         try:
             ffmpeg = find_ffmpeg()
@@ -755,7 +565,7 @@ class App:
                     self.videos = collected
                     self.q.put(('add_rows', collected))
                     self._log(f'已保留中途提取到的 {len(collected)} 个播放源。\n')
-                    threading.Thread(target=self._thumb_worker, daemon=True).start()
+                    threading.Thread(target=self._thumb_worker, args=(list(collected), generation), daemon=True).start()
                 return
 
             if not collected:
@@ -774,7 +584,7 @@ class App:
             self._set_progress(total_urls, total_urls, '完成')
             self._status(f'提取到 {len(collected)} 个播放源,正在加载封面...')
             self._log(f'共提取到 {len(collected)} 个播放源。\n')
-            threading.Thread(target=self._thumb_worker, daemon=True).start()
+            threading.Thread(target=self._thumb_worker, args=(list(collected), generation), daemon=True).start()
         except Exception as e:
             self._log(f'提取出错: {e}\n')
             self._status('提取出错')
@@ -817,51 +627,16 @@ class App:
         else:
             tag_color = '#888'
         ttk.Label(info, text=tag, foreground=tag_color).pack(anchor='w')
-        status_label = ttk.Label(info, text='', foreground='#0066cc')
-        status_label.pack(anchor='w')
-
         idx = len(self.rows)
-        ops = ttk.Frame(row)
-        ops.pack(side='right', padx=4)
-        btn_dl = ttk.Button(ops, text='下载', width=5,
-                            command=lambda i=idx: self._on_row_download(i))
-        btn_dl.pack(side='left', padx=1)
-        btn_pause = ttk.Button(ops, text='暂停', width=4, state='disabled',
-                               command=lambda i=idx: self._on_row_pause(i))
-        btn_pause.pack(side='left', padx=1)
-        btn_resume = ttk.Button(ops, text='继续', width=4, state='disabled',
-                                command=lambda i=idx: self._on_row_resume(i))
-        btn_resume.pack(side='left', padx=1)
-        btn_cancel = ttk.Button(ops, text='取消', width=4, state='disabled',
-                                command=lambda i=idx: self._on_row_cancel(i))
-        btn_cancel.pack(side='left', padx=1)
+        ttk.Button(row, text='加入队列', command=lambda i=idx: self._on_row_download(i)).pack(side='right', padx=4)
+        self.rows.append({'var': var, 'thumb_label': lbl, 'frame': row, 'data': dict(v), 'title': v['title'], 'url': v['url'], 'is_episode': v.get('is_episode'), 'is_m3u8': v.get('is_m3u8')})
 
-        self.rows.append({
-            'var': var,
-            'thumb_label': lbl,
-            'url': v['url'],
-            'title': v['title'],
-            'is_m3u8': v.get('is_m3u8'),
-            'is_episode': v.get('is_episode'),
-            'referer': v.get('referer'),
-            'status_label': status_label,
-            'frame': row,
-            'btns': {
-                'dl': btn_dl,
-                'pause': btn_pause,
-                'resume': btn_resume,
-                'cancel': btn_cancel,
-            },
-            'paused': False,
-            'cancelled': False,
-            'ui_state': 'idle',
-        })
-
-    def _thumb_worker(self):
+    def _thumb_worker(self, videos, generation):
         """并行加载封面,最多 6 线程。"""
-        tasks = [(i, v.get('thumbnail')) for i, v in enumerate(self.videos) if v.get('thumbnail')]
+        tasks = [(i, v.get('thumbnail')) for i, v in enumerate(videos) if v.get('thumbnail')]
         if not tasks:
-            self._status(f'提取到 {len(self.videos)} 个播放源')
+            if generation == self._generation:
+                self._status(f'提取到 {len(videos)} 个播放源')
             return
 
         def fetch_one(item):
@@ -885,370 +660,138 @@ class App:
                 i, jpeg = fut.result()
                 done += 1
                 if jpeg:
-                    self.q.put(('thumb_bytes', (i, jpeg)))
+                    self.q.put(('thumb_bytes', (generation, i, jpeg)))
                 if done == len(tasks):
-                    self._status(f'提取到 {len(self.videos)} 个播放源')
+                    if generation == self._generation:
+                        self._status(f'提取到 {len(videos)} 个播放源')
 
 
-    # ---------- 下载 ----------
+
+
+    # ---------- 独立持久下载队列 ----------
+    def _load_download_tasks(self):
+        try:
+            self.download_manager = DownloadQueue(
+                self.download_path, profile_lookup=self.config.find_profile, ffmpeg=find_ffmpeg(),
+                on_change=lambda tasks: self.q.put(('download_change', tasks)),
+                log=lambda text: self.q.put(('download_log', text)))
+            self.q.put(('download_change', self.download_manager.snapshot()))
+            if self.download_manager.load_error:
+                self.q.put(('download_error', self.download_manager.load_error))
+        except Exception as error:
+            self.q.put(('download_error', f'加载下载队列失败：{error}'))
+
+    def _show_download_error(self, error):
+        error = str(error)
+        self.download_entry_var.set('下载队列出错 · 点击查看')
+        if error != self._download_error:
+            self._download_error = error
+            messagebox.showerror('下载队列错误', error, parent=self.root)
+
+    def _queue_action(self, method, *args):
+        if self._closing:
+            return
+        try:
+            if self.download_manager is None:
+                raise RuntimeError('下载队列未成功载入，请检查日志')
+            return getattr(self.download_manager, method)(*args)
+        except Exception as error:
+            self._show_download_error(error)
+        finally:
+            if self.download_manager:
+                self._refresh_download_ui(self.download_manager.snapshot())
+
     def _on_download(self):
-        if self.busy and not self._dl_active:
-            messagebox.showinfo('提示', '当前正在提取,请稍候')
+        self._enqueue_rows([r for r in self.rows if r['var'].get()])
+
+    def _on_row_download(self, idx):
+        if 0 <= idx < len(self.rows):
+            self._enqueue_rows([self.rows[idx]])
+
+    def _enqueue_rows(self, rows):
+        if not rows:
+            messagebox.showwarning('提示', '请先勾选至少一个视频', parent=self.root)
             return
-        selected = [(i, r) for i, r in enumerate(self.rows) if r['var'].get()]
-        if not selected:
-            messagebox.showwarning('提示', '请先勾选至少一个视频')
+        duration = self.duration_var.get().strip()
+        if duration and (not duration.isdigit() or int(duration) <= 0):
+            messagebox.showerror('时长错误', '时长应为正整数或留空', parent=self.root)
             return
-        out_dir = self.out_dir_var.get().strip() or DEFAULT_DIR
-        want_audio = self.audio_var.get()
-        dur = self.duration_var.get().strip()
-        duration = int(dur) if dur.isdigit() else None
-        skip_exist = self.skip_exist_var.get()
-        self._save_settings()
-
-        if self._dl_active:
-            added = 0
-            for i, r in selected:
-                if r.get('ui_state') in ('waiting', 'running', 'paused'):
-                    continue
-                if i in self._dl_queue or i == self.current_row_idx:
-                    continue
-                r['cancelled'] = False
-                r['paused'] = False
-                self._dl_queue.append(i)
-                self._set_row_status(i, '等待中', '#888')
-                self._set_row_controls(i, 'waiting')
-                added += 1
-            if added:
-                self._status(f'已追加 {added} 项到队列')
-            else:
-                messagebox.showinfo('提示', '所选项目已在队列中')
-            return
-
-        self._start_download_session(selected, out_dir, want_audio, duration, skip_exist)
-
-    def _start_download_session(self, selected, out_dir, want_audio, duration, skip_exist):
-        self.paused = False
-        self.cancelled = False
-        self.current_proc = None
-        self.busy = True
-        self._dl_active = True
-        self._dl_queue = []
-        self._set_downloading_buttons()
-        self._set_progress(0, len(selected), f'0/{len(selected)}')
-        selected_ids = {i for i, _ in selected}
-        for i, r in selected:
-            r['cancelled'] = False
-            r['paused'] = False
-            self._set_row_status(i, '等待中', '#888')
-            self._set_row_controls(i, 'waiting')
-        for i, r in enumerate(self.rows):
-            if i not in selected_ids and r.get('ui_state') == 'idle':
-                self._set_row_controls(i, 'locked')
-        self._status(f'准备下载 {len(selected)} 个视频...')
-        threading.Thread(
-            target=self._download_worker,
-            args=(selected, out_dir, want_audio, duration, skip_exist),
-            daemon=True,
-        ).start()
-
-    def _expected_path(self, out_dir, title):
-        return os.path.join(out_dir, safe_name(title) + '.mp4')
-
-    def _find_existing(self, out_dir, title):
-        expect = self._expected_path(out_dir, title)
-        if os.path.exists(expect) and os.path.getsize(expect) > 1024:
-            return expect
-        sn = safe_name(title)
         try:
-            files = os.listdir(out_dir)
-        except Exception:
-            return None
-        for f in files:
-            if f.lower().endswith('.mp4') and (sn in f or f.startswith(sn[:40])):
-                p = os.path.join(out_dir, f)
-                try:
-                    if os.path.getsize(p) > 1024:
-                        return p
-                except Exception:
-                    continue
-        return None
+            self._save_settings()
+        except Exception as error:
+            self._show_download_error(f'保存设置失败：{error}')
+            return
+        options = dict(out_dir=self.out_dir_var.get().strip() or DEFAULT_DIR,
+                       want_audio=self.audio_var.get(), duration=int(duration) if duration else None,
+                       skip_exist=self.skip_exist_var.get())
+        added = self._queue_action('add', [dict(r['data']) for r in rows], options)
+        if added is not None:
+            self._log(f'已加入下载队列 {added} 项（重复任务自动跳过）。\n')
 
-    def _download_worker(self, selected, out_dir, want_audio, duration, skip_exist):
-        try:
-            ffmpeg = find_ffmpeg()
-            if not ffmpeg:
-                self._log('未找到 ffmpeg\n')
-                return
-            os.makedirs(out_dir, exist_ok=True)
+    def _open_download_list(self):
+        if self.download_window is not None and self.download_window.winfo_exists():
+            self.download_window.deiconify()
+            self.download_window.lift()
+            return
+        win = self.download_window = tk.Toplevel(self.root)
+        win.title('下载列表')
+        win.geometry('960x440')
+        win.protocol('WM_DELETE_WINDOW', win.withdraw)
+        columns = ('title', 'state', 'progress', 'speed', 'error')
+        tree = self.download_tree = ttk.Treeview(win, columns=columns, show='headings', selectmode='extended')
+        for key, title, width in zip(columns, ['标题', '状态', '进度', '速度', '错误 / 输出'],
+                                     [260, 90, 90, 110, 260]):
+            tree.heading(key, text=title)
+            tree.column(key, width=width)
+        scroll = ttk.Scrollbar(win, orient='vertical', command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y')
+        tree.pack(fill='both', expand=True, padx=8, pady=8)
+        actions = ttk.Frame(win)
+        actions.pack(fill='x', padx=8, pady=8)
+        def selected(method):
+            ids = tree.selection()
+            if ids:
+                self._queue_action(method, list(ids))
+        for label, method in [('暂停所选', 'pause'), ('恢复所选', 'resume'), ('移除所选', 'remove')]:
+            ttk.Button(actions, text=label, command=lambda m=method: selected(m)).pack(side='left', padx=3)
+        for label, method in [('全部暂停', 'pause'), ('全部恢复', 'resume'), ('清理已完成', 'clear_completed')]:
+            ttk.Button(actions, text=label, command=lambda m=method: self._queue_action(m)).pack(side='left', padx=3)
+        ttk.Label(win, text='关闭此窗口后下载会继续；关闭主程序后任务保存为暂停状态。').pack(pady=(0, 8))
+        self._refresh_download_ui()
 
-            pending = list(selected)
-            pending_ids = {i for i, _ in pending}
-            ok_n = fail_n = skip_n = 0
-            done_n = 0
-            pool = None
-
-            while pending or self._dl_queue:
-                if self.cancelled:
-                    while self._dl_queue:
-                        qi = self._dl_queue.pop(0)
-                        if 0 <= qi < len(self.rows):
-                            self._set_row_status(qi, '已取消', '#999')
-                            self._set_row_controls(qi, 'cancelled')
-                    for row_idx, r in pending:
-                        if r.get('ui_state') == 'waiting':
-                            self._set_row_status(row_idx, '已取消', '#999')
-                            self._set_row_controls(row_idx, 'cancelled')
-                    pending.clear()
-                    break
-
-                while self._dl_queue:
-                    qi = self._dl_queue.pop(0)
-                    if qi in pending_ids:
-                        continue
-                    if 0 <= qi < len(self.rows):
-                        pending.append((qi, self.rows[qi]))
-                        pending_ids.add(qi)
-
-                if not pending:
-                    break
-
-                row_idx, r = pending.pop(0)
-                pending_ids.discard(row_idx)
-
-                if r.get('cancelled'):
-                    self._set_row_status(row_idx, '已取消', '#999')
-                    self._set_row_controls(row_idx, 'cancelled')
-                    continue
-
-                total_hint = done_n + 1 + len(pending) + len(self._dl_queue)
-                self.current_row_idx = row_idx
-                self.paused = False
-                r['paused'] = False
-                self._set_progress(done_n, max(total_hint, 1), f'{done_n}/{total_hint}')
-                self._status(f'({done_n + 1}) 下载中: {r["title"][:40]}')
-                self._log(f'\n===== [{done_n + 1}] {r["title"]} =====\n')
-                self._set_row_controls(row_idx, 'running')
-                self.q.put(('global_dl_btns', 'running'))
-
-                if skip_exist:
-                    exist = self._find_existing(out_dir, r['title'])
-                    if exist:
-                        self._log(f'已存在,跳过: {exist}\n')
-                        self._set_row_status(row_idx, '已存在(跳过)', '#888')
-                        self._set_row_controls(row_idx, 'skipped')
-                        skip_n += 1
-                        done_n += 1
-                        continue
-
-                url, title = r['url'], r['title']
-                is_m3u8, referer = r.get('is_m3u8'), r.get('referer')
-                is_episode = r.get('is_episode')
-
-                if is_episode:
-                    self._set_row_status(row_idx, '嗅探中', '#0066cc')
-                    if pool is None:
-                        pool = BrowserPool(log_fn=self._log)
-                    mp4 = self._download_episode(r, out_dir, ffmpeg, row_idx, pool)
-                elif is_m3u8:
-                    self._set_row_status(row_idx, '下载中', '#0066cc')
-                    mp4 = self._download_m3u8(url, title, referer, out_dir, ffmpeg, row_idx)
+    def _refresh_download_ui(self, tasks=None):
+        if tasks is not None:
+            self.download_tasks = tasks
+        tasks = self.download_tasks
+        active = [t for t in tasks if t['state'] == 'running']
+        completed = sum(t['state'] == 'done' for t in tasks)
+        speed = sum(float(t.get('speed') or 0) for t in active)
+        progress = active[0].get('progress') if active else None
+        percent = f'{progress:.1f}%' if progress is not None else '进度未知'
+        text = f'下载列表 · {completed}/{len(tasks)} 完成'
+        if active:
+            text += f' · {percent} · {fmt_bytes(speed)}/s'
+        if not self._closing:
+            self.download_entry_var.set(text)
+        if self.download_tree is not None and self.download_tree.winfo_exists():
+            tree = self.download_tree
+            ids = {t['id'] for t in tasks}
+            for iid in tree.get_children():
+                if iid not in ids:
+                    tree.delete(iid)
+            states = dict(waiting='等待', running='下载中', paused='暂停', done='完成', failed='失败')
+            for t in tasks:
+                p = t.get('progress')
+                values = (t['title'], states.get(t['state'], t['state']),
+                          f'{p:.1f}%' if p is not None else '—',
+                          f'{fmt_bytes(t.get("speed") or 0)}/s', t.get('error') or t.get('output') or '')
+                if tree.exists(t['id']):
+                    tree.item(t['id'], values=values)
                 else:
-                    self._set_row_status(row_idx, '下载中', '#0066cc')
-                    mp4 = self._download_regular(url, out_dir, ffmpeg, row_idx)
-
-                if mp4 == 'CANCELLED' or r.get('cancelled'):
-                    self._set_row_status(row_idx, '已取消', '#999')
-                    self._set_row_controls(row_idx, 'cancelled')
-                    done_n += 1
-                    continue
-
-                if mp4:
-                    ok_n += 1
-                    if want_audio:
-                        self._status(f'提取音频: {title[:40]}')
-                        self._set_row_status(row_idx, '提取音频中', '#0066cc')
-                        mp3 = self._extract_audio(mp4, ffmpeg, duration)
-                        if mp3:
-                            self._log(f'音频已保存: {mp3}\n')
-                    self._set_row_status(row_idx, '已完成', '#00aa00')
-                    self._set_row_controls(row_idx, 'done')
-                else:
-                    fail_n += 1
-                    self._set_row_status(row_idx, '失败', '#cc0000')
-                    self._set_row_controls(row_idx, 'failed')
-                done_n += 1
-                left = len(pending) + len(self._dl_queue)
-                self._set_progress(done_n, max(done_n + left, 1), f'{done_n}/{done_n + left}')
-
-            if pool:
-                try:
-                    pool.close()
-                except Exception:
-                    pass
-            if self.cancelled:
-                self._status('已取消')
-                self._log('\n已取消下载。\n')
-            else:
-                summary = f'完成:成功 {ok_n},失败 {fail_n},跳过 {skip_n}'
-                self._status(summary)
-                self._log(f'\n全部完成。{summary}\n')
-                self._set_progress(done_n, max(done_n, 1), '完成')
-        except Exception as e:
-            self._log(f'下载出错: {e}\n')
-            self._status('下载出错')
-        finally:
-            self.current_proc = None
-            self.current_row_idx = None
-            self.paused = False
-            self.cancelled = False
-            self._dl_active = False
-            self._dl_queue = []
-            self.q.put(('done', None))
-
-    def _download_regular(self, url, out_dir, ffmpeg, row_idx=None):
-        headers = {'Referer': 'https://www.bilibili.com/'} if (
-            'bilibili' in url or 'b23.tv' in url) else None
-        options = {
-            'ffmpeg_location': ffmpeg,
-            'retries': 5,
-            'fragment_retries': 5,
-            'format': 'bv*+ba/b',
-            'merge_output_format': 'mp4',
-            'outtmpl': os.path.join(out_dir, '%(title)s.%(ext)s'),
-        }
-        if headers:
-            options['http_headers'] = headers
-        return self._run_download(url, options, out_dir, row_idx)
-
-    def _download_m3u8(self, url, title, referer, out_dir, ffmpeg, row_idx=None):
-        headers = {'User-Agent': UA}
-        if referer:
-            headers['Referer'] = referer
-            # 部分 CDN 还校验 Origin
-            try:
-                origin_match = re.match(r'(https?://[^/]+)', referer)
-                if origin_match:
-                    headers['Origin'] = origin_match.group(1)
-            except Exception:
-                pass
-        options = {
-            'ffmpeg_location': ffmpeg,
-            'retries': 5,
-            'fragment_retries': 5,
-            'format': 'bv*+ba/b',
-            'merge_output_format': 'mp4',
-            'concurrent_fragment_downloads': 8,
-            'outtmpl': os.path.join(out_dir, safe_name(title) + '.%(ext)s'),
-            'http_headers': headers,
-        }
-        return self._run_download(url, options, out_dir, row_idx)
-
-    def _download_episode(self, r, out_dir, ffmpeg, row_idx=None, pool=None):
-        """下载剧集条目:先嗅探该集的 m3u8,再下载。"""
-        url = r['url']
-        self._log('嗅探该集视频源...\n')
-        own = pool is None
-        if own:
-            pool = BrowserPool(log_fn=self._log)
-        try:
-            profile = self.config.find_profile(url)
-            _title, streams, _ = sniff_page(
-                url, pool, profile,
-                collect_episodes=False,
-                should_cancel=lambda: self.extract_cancelled or self.cancelled,
-                log=self._log)
-        finally:
-            if own:
-                pool.close()
-        stream_url = first_stream_url(streams)
-        if not stream_url:
-            self._log('嗅探视频源失败。\n')
-            return None
-        return self._download_m3u8(stream_url, r['title'], url, out_dir, ffmpeg, row_idx)
-
-    def _run_download(self, url, options, out_dir, row_idx=None):
-        """执行下载任务，支持暂停、取消和断点续传。"""
-        row = self.rows[row_idx] if row_idx is not None and 0 <= row_idx < len(self.rows) else None
-        while True:
-            if self.cancelled or (row and row.get('cancelled')):
-                return 'CANCELLED'
-            self._wait_resume(row)
-            if self.cancelled or (row and row.get('cancelled')):
-                return 'CANCELLED'
-
-            before = {f for f in os.listdir(out_dir) if f.lower().endswith(('.mp4', '.mkv', '.webm'))}
-            before_mtime = {f: os.path.getmtime(os.path.join(out_dir, f)) for f in before}
-
-            def should_cancel():
-                return self.cancelled or bool(row and row.get('cancelled'))
-
-            def should_pause():
-                return self.paused or bool(row and row.get('paused'))
-
-            def on_progress(status):
-                if status.get('status') != 'downloading':
-                    return
-                downloaded = status.get('downloaded_bytes') or 0
-                total = status.get('total_bytes') or status.get('total_bytes_estimate')
-                pct = f'{downloaded * 100 / total:.1f}' if total else '?'
-                speed = status.get('speed')
-                speed_text = f'{fmt_bytes(speed)}/s' if speed else '速度计算中'
-                eta = status.get('eta')
-                eta_text = f' · 剩余 {fmt_duration(eta)}' if eta is not None else ''
-                total_text = f' / {fmt_bytes(total)}' if total else ''
-                self._status(
-                    f'下载中 {pct}% · {fmt_bytes(downloaded)}{total_text} · '
-                    f'{speed_text}{eta_text}')
-                if row_idx is not None:
-                    self._set_row_status(
-                        row_idx, f'下载中 {pct}% · {speed_text}', '#0066cc')
-
-            try:
-                download_video(
-                    url, options, should_cancel, should_pause, on_progress, self._log)
-            except DownloadCancelled:
-                return 'CANCELLED'
-            except DownloadPaused:
-                self._log('已暂停，当前视频保留进度（断点续传）。\n')
-                continue
-            except Exception as e:
-                if should_cancel():
-                    return 'CANCELLED'
-                self._log(f'下载失败: {e}\n')
-                return None
-
-            after_files = [f for f in os.listdir(out_dir)
-                           if f.lower().endswith(('.mp4', '.mkv', '.webm'))]
-            candidates = []
-            for filename in after_files:
-                output = os.path.join(out_dir, filename)
-                if filename not in before:
-                    candidates.append(output)
-                elif os.path.getmtime(output) > before_mtime.get(filename, 0) + 0.5:
-                    candidates.append(output)
-            if candidates:
-                candidates.sort(key=lambda output: os.path.getmtime(output), reverse=True)
-                mp4 = candidates[0]
-                self._log(f'视频已保存: {mp4}\n')
-                return mp4
-            self._log('下载完成，但未找到新增的视频文件。\n')
-            return None
-
-    def _extract_audio(self, mp4, ffmpeg, duration):
-        suffix = f'_前{duration}秒' if duration else ''
-        base, ext = os.path.splitext(mp4)
-        mp3 = base + suffix + '.mp3'
-        cmd = [ffmpeg, '-y', '-loglevel', 'error', '-i', mp4,
-               '-vn', '-c:a', 'libmp3lame', '-b:a', '192k']
-        if duration:
-            cmd += ['-t', str(duration)]
-        cmd += [mp3]
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace')
-        if r.returncode == 0 and os.path.exists(mp3):
-            return mp3
-        self._log('音频提取失败: ' + (r.stderr or '')[-300:] + '\n')
-        return None
+                    tree.insert('', 'end', iid=t['id'], values=values)
+        if self.download_manager and self.download_manager.save_error:
+            self._show_download_error(self.download_manager.save_error)
 
 
 class ConfigWindow(tk.Toplevel):

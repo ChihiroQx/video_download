@@ -10,7 +10,7 @@
 
 ```bash
 python -m pip install -r requirements.txt
-python packaging/build.py --version 0.2.0
+python packaging/build.py --version 0.2.2
 ```
 
 构建完成后检查以下目录：
@@ -22,7 +22,7 @@ ZIP 创建成功后，构建脚本会删除未压缩的 PyInstaller 应用目录
 
 ## 2. 创建 Release
 
-1. 推送对应版本标签，例如 `v0.2.0`。
+1. 推送对应版本标签，例如 `v0.2.2`。
 2. GitHub：推送 `v*` 标签后，Actions 会构建 Windows 包并挂到同名 Release。
 3. Gitee：在仓库页面创建同名 Release，上传 Windows 安装程序与 Windows ZIP。
 4. 如需 macOS，在 Intel Mac / Apple Silicon Mac 上本地构建后手动上传 DMG 和 ZIP。
