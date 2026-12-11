@@ -4,6 +4,9 @@ __pycache__/
 build/
 dist/
 browsers/
+.venv/
+.download-cache/
+.DS_Store
 
 # Per-user application data
 settings.json

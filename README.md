@@ -45,19 +45,19 @@
 
 ```bash
 python -m pip install -r requirements.txt
-python packaging/build.py --version 0.1.0
+python packaging/build.py --version 0.2.4
 ```
 
 构建过程会下载与当前系统架构匹配的 Chromium，并生成：
 
 - Windows：PyInstaller 应用目录和 Inno Setup 安装程序；入口 `启动视频下载工具.exe` 会启动主程序并隔离 Python 环境变量。
 - macOS：`.app` 与 DMG。
-- `dist/视频下载工具-<版本>-<系统>-<架构>.zip`：包含应用目录、`_internal`、发行清单和哈希文件的便携压缩包。
-- ZIP 创建成功后会自动删除未压缩的应用目录和外部清单，避免将大量原始资源提交到 Git。
+- `dist/视频下载工具-<版本>-<系统>-<架构>.zip`：包含应用、发行清单和哈希文件的便携压缩包（Windows 为应用目录及 `_internal`，macOS 为 `.app`）。
+- Windows 在打包完成后删除未压缩的应用目录和外部清单；macOS 保留 `.app` 及清单，方便直接运行和校验。所有构建产物均不应提交到 Git。
 
 Windows 构建安装包需要安装 Inno Setup，并确保 `ISCC.exe` 位于 `PATH`，或通过 `ISCC` 环境变量提供其路径。
 
-构建完成后，请按 `RELEASE.md` 将 `dist/` 和 Windows 安装程序产物上传为 Gitee Release 附件；不要执行 `git add` 将安装包或 ZIP 加入代码提交。GitHub Actions 工作流位于 `.github/workflows/release.yml`，会分别构建 Windows、Intel macOS 与 Apple Silicon macOS 产物。
+构建完成后，请按 `RELEASE.md` 将 `dist/` 和 Windows 安装程序产物上传为 Gitee Release 附件；不要执行 `git add` 将安装包或 ZIP 加入代码提交。GitHub Actions 工作流位于 `.github/workflows/release.yml`，当前只构建 Windows 产物。Intel macOS 与 Apple Silicon macOS 需要分别在对应架构的 Mac 上本地构建，再上传到 Release。macOS 构建保留 Chromium 的应用结构和符号链接，并使用本地 ad-hoc 签名；未进行 Apple 公证。
 
 ## 开发运行
 

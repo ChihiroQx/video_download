@@ -32,8 +32,7 @@ def data_separator() -> str:
 
 
 def install_browser() -> None:
-    if BROWSER_DIR.is_dir() and any(BROWSER_DIR.iterdir()):
-        return
+    # Playwright checks its own installation markers and repairs partial downloads.
     BROWSER_DIR.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=str(BROWSER_DIR))
     run([sys.executable, '-m', 'playwright', 'install', 'chromium'], env)
@@ -96,7 +95,6 @@ def build_application() -> Path:
         '--workpath', str(BUILD_DIR / 'work'),
         '--specpath', str(BUILD_DIR / 'spec'),
         '--add-data', f'{ROOT / "defaults"}{separator}defaults',
-        '--add-data', f'{BROWSER_DIR}{separator}browsers',
         '--add-data', f'{LICENSE_DIR}{separator}licenses',
         '--collect-all', 'yt_dlp',
         '--collect-all', 'imageio_ffmpeg',
@@ -104,12 +102,27 @@ def build_application() -> Path:
         '--collect-all', 'PIL',
         str(ROOT / 'video_dl_gui.py'),
     ]
+    if platform.system() != 'Darwin':
+        command[-1:-1] = ['--add-data', f'{BROWSER_DIR}{separator}browsers']
     run(command)
     if platform.system() == 'Windows':
         create_windows_launcher(DIST_DIR / APP_NAME)
     if platform.system() == 'Darwin':
-        return DIST_DIR / f'{APP_NAME}.app'
+        application = DIST_DIR / f'{APP_NAME}.app'
+        bundle_macos_browsers(application)
+        return application
     return DIST_DIR / APP_NAME
+
+
+def bundle_macos_browsers(application: Path) -> None:
+    # Keep Chromium's nested bundles and symlinks intact, outside PyInstaller's
+    # binary collection/re-signing pass. _MEIPASS points into Frameworks.
+    resources = application / 'Contents' / 'Resources' / 'browsers'
+    run(['ditto', str(BROWSER_DIR), str(resources)])
+    link = application / 'Contents' / 'Frameworks' / 'browsers'
+    link.symlink_to('../Resources/browsers', target_is_directory=True)
+    run(['codesign', '--force', '--sign', '-', str(application)])
+    run(['codesign', '--verify', '--deep', '--strict', str(application)])
 
 
 def sha256(path: Path) -> str:
@@ -153,13 +166,21 @@ def package_portable_zip(application: Path, version: str) -> Path:
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
-    shutil.copytree(application, staging / application.name)
+    if platform.system() == 'Darwin':
+        run(['ditto', str(application), str(staging / application.name)])
+    else:
+        shutil.copytree(application, staging / application.name)
     shutil.copyfile(DIST_DIR / 'RELEASE_MANIFEST.json', staging / 'RELEASE_MANIFEST.json')
     shutil.copyfile(DIST_DIR / 'SHA256SUMS.txt', staging / 'SHA256SUMS.txt')
     archive_base = DIST_DIR / portable_archive_name(version)
     archive_path = Path(f'{archive_base}.zip')
     if archive_path.exists():
         archive_path.unlink()
+    if platform.system() == 'Darwin':
+        # Archive the staging contents (app + manifests), retaining symlinks and
+        # resource forks. No --keepParent: the staging directory is not a product.
+        run(['ditto', '-c', '-k', '--sequesterRsrc', str(staging), str(archive_path)])
+        return archive_path
     with zipfile.ZipFile(archive_path, 'w', compression=zipfile.ZIP_DEFLATED,
                          compresslevel=6) as bundle:
         for path in staging.rglob('*'):
@@ -190,7 +211,7 @@ def package_macos(application: Path, version: str) -> None:
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
-    shutil.copytree(application, staging / application.name)
+    run(['ditto', str(application), str(staging / application.name)])
     os.symlink('/Applications', staging / 'Applications')
     target = DIST_DIR / f'{APP_NAME}-{version}-{platform.machine()}.dmg'
     run([
@@ -215,7 +236,8 @@ def main() -> int:
             package_windows(application, args.version)
         else:
             package_macos(application, args.version)
-    remove_uncompressed_release(application)
+    if platform.system() == 'Windows':
+        remove_uncompressed_release(application)
     return 0
 
 
