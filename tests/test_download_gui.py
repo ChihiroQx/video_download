@@ -83,6 +83,21 @@ class DownloadGuiTests(unittest.TestCase):
     def item(title, url):
         return dict(title=title, url=url, is_m3u8=False, is_episode=False, referer=None)
 
+    def test_fragment_setting_is_independent_and_captured_on_enqueue(self):
+        app = self.app
+        self.assertEqual(app.fragment_var.get(), 4)
+        app.fragment_var.set(8)
+        app._save_settings()
+        app.fragment_var.set(1)
+        app._apply_settings()
+        self.assertEqual(app.concurrency_var.get(), '2')
+        app._add_row(self.item('分片测试', 'https://example.test/video.m3u8'))
+        app._on_row_download(0)
+        self.pump(self.entered.is_set)
+        # 修改界面设置不应影响已入队任务的暂停、恢复和重试。
+        app.fragment_var.set(16)
+        self.assertEqual(app.download_manager.snapshot()[0]['options']['fragment_concurrency'], 8)
+
     def test_replace_extraction_rows_while_downloading(self):
         app = self.app
         app._add_row(self.item('第一部', 'https://example.test/one.mp4'))

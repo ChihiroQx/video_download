@@ -64,6 +64,21 @@ class QueueTests(unittest.TestCase):
         self.wait(lambda: len(queue.snapshot()) == count and
                   all(t['state'] == 'done' for t in queue.snapshot()))
 
+    def test_fragment_limits_reach_engine_and_survive_reload(self):
+        queue = self.queue()
+        # 旧版调用不传并发数；损坏的值也必须限制在安全范围内。
+        cases = [({}, 4), ({'fragment_concurrency': 9999}, 4),
+                 ({'fragment_concurrency': 1}, 1), ({'fragment_concurrency': 8}, 8)]
+        for i, (extra, _) in enumerate(cases):
+            queue.add([self.item(f'https://example/{i}.m3u8')], {**self.options, **extra})
+        self.done(queue, len(cases))
+        expected = [value for _, value in cases]
+        self.assertEqual([call.args[1]['concurrent_fragment_downloads']
+                          for call in self.mock.call_args_list], expected)
+        queue.close()
+        self.assertEqual([t['options']['fragment_concurrency']
+                          for t in self.queue().snapshot()], expected)
+
     def test_add_copy_options_dedupe_and_completed(self):
         queue = self.queue()
         items = [self.item(), self.item('https://example/second')]

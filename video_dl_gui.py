@@ -43,6 +43,7 @@ from app_runtime import (
     seed_user_file,
     user_data_path,
 )
+from gettext import gettext
 from download_queue import DownloadQueue
 from extractor import enrich_media_sizes, extract_via_ytdlp, sniff_via_playwright
 from site_rules import RuleConfig, load_json, save_json
@@ -136,6 +137,7 @@ class App:
             self.duration_var.set(str(s.get('duration') or ''))
         self.skip_exist_var.set(bool(s.get('skip_exist', True)))
         self.concurrency_var.set(str(s.get('sniff_concurrency', 2)))
+        self.fragment_var.set(DownloadQueue.fragment_count(s.get('fragment_concurrency')))
 
     def _save_settings(self):
         try:
@@ -151,6 +153,7 @@ class App:
             'duration': self.duration_var.get().strip(),
             'skip_exist': self.skip_exist_var.get(),
             'sniff_concurrency': self.concurrency_var.get().strip() or '2',
+            'fragment_concurrency': self.fragment_var.get(),
         }
         save_json(SETTINGS_PATH, data)
         self.settings = data
@@ -245,9 +248,16 @@ class App:
         self.skip_exist_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opt, text='跳过已存在', variable=self.skip_exist_var).pack(
             side='left', padx=(12, 0))
-        ttk.Label(opt, text='  嗅探并发:').pack(side='left', padx=(12, 0))
+        # 两项并发设置独占一行，防止窄窗口截断右侧的下载设置。
+        parallel = ttk.Frame(self.root)
+        parallel.pack(fill='x', padx=12, pady=4)
+        ttk.Label(parallel, text='嗅探并发:').pack(side='left')
         self.concurrency_var = tk.StringVar(value='2')
-        ttk.Spinbox(opt, from_=1, to=4, width=3, textvariable=self.concurrency_var).pack(side='left')
+        ttk.Spinbox(parallel, from_=1, to=4, width=3, textvariable=self.concurrency_var).pack(side='left')
+        ttk.Label(parallel, text=gettext('分片并发:')).pack(side='left', padx=(12, 0))
+        self.fragment_var = tk.IntVar(value=DownloadQueue.DEFAULT_FRAGMENTS)
+        ttk.Combobox(parallel, state='readonly', width=3, textvariable=self.fragment_var,
+                     values=DownloadQueue.FRAGMENT_CHOICES).pack(side='left')
 
         out = ttk.Frame(self.root)
         out.pack(fill='x', padx=12, pady=4)
@@ -716,6 +726,7 @@ class App:
             return
         options = dict(out_dir=self.out_dir_var.get().strip() or DEFAULT_DIR,
                        want_audio=self.audio_var.get(), duration=int(duration) if duration else None,
+                       fragment_concurrency=self.fragment_var.get(),
                        skip_exist=self.skip_exist_var.get())
         added = self._queue_action('add', [dict(r['data']) for r in rows], options)
         if added is not None:

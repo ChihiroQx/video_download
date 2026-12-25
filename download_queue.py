@@ -36,6 +36,15 @@ def _number(value, default=0):
 
 
 class DownloadQueue:
+    # 仅限制单个任务内的分片线程数，队列仍按顺序执行各个视频。
+    FRAGMENT_CHOICES = (1, 2, 4, 8, 16)
+    DEFAULT_FRAGMENTS = 4
+
+    @classmethod
+    def fragment_count(cls, value):
+        # 旧队列没有这个字段；也避免损坏的设置导致创建过多线程。
+        return value if type(value) is int and value in cls.FRAGMENT_CHOICES else cls.DEFAULT_FRAGMENTS
+
     def __init__(self, path, profile_lookup, ffmpeg, on_change=None, log=None):
         self.path = Path(path)
         self.profile_lookup = profile_lookup
@@ -121,6 +130,7 @@ class DownloadQueue:
         return dict(out_dir=os.path.abspath(os.fspath(options.get('out_dir') or '.')),
                     want_audio=bool(options.get('want_audio', False)),
                     duration=options.get('duration'),
+                    fragment_concurrency=DownloadQueue.fragment_count(options.get('fragment_concurrency')),
                     skip_exist=bool(options.get('skip_exist', True)))
 
     def _log(self, message):
@@ -373,6 +383,7 @@ class DownloadQueue:
         settings = dict(outtmpl=str(stem).replace('%', '%%') + '.%(ext)s',
                         format='bv*+ba/b', merge_output_format='mp4', noplaylist=True,
                         retries=5, fragment_retries=5, continuedl=True,
+                        concurrent_fragment_downloads=options['fragment_concurrency'],
                         overwrites=(not options['skip_exist'] and Path(expected).is_file()),
                         nopart=False, http_headers=headers,
                         keepvideo=True)
