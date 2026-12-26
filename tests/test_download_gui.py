@@ -83,6 +83,34 @@ class DownloadGuiTests(unittest.TestCase):
     def item(title, url):
         return dict(title=title, url=url, is_m3u8=False, is_episode=False, referer=None)
 
+    def test_subscription_history_scan_and_download(self):
+        # 真实 Tk、队列和目录；仅替换网络边界，确保检查时不解析视频源。
+        app = self.app
+        manager = app.subscriptions
+        page = 'https://www.olevod.com/player/vod/2-88282-{}.html'
+        pages = {n: page.format(n) for n in range(1, 6)}
+        local = self.directory / 'local'
+        local.mkdir()
+        (local / '剧名 S01E03.mkv').write_bytes(b'video')
+        app.subscription_btn.invoke()
+        with patch('subscription_manager.fetch_episodes', return_value=pages):
+            sid = manager.add(pages[1], '剧名', app.out_dir_var.get(), scan_dir=str(local))
+            manager.check()
+            self.pump(lambda: not manager.busy)
+        self.assertEqual(manager.states(sid), {1: 'gap', 2: 'gap', 3: 'owned', 4: 'new', 5: 'new'})
+        manager.ignore(sid, [4])
+        self.assertEqual(manager.states(sid)[4], 'ignored')
+        with patch('download_queue.sniff_page', return_value=('剧名', [{'url': 'https://example.test/test.m3u8'}], [])), \
+                patch('download_queue.BrowserPool'):
+            self.assertEqual(manager.download(sid, [3, 4, 5]), 1)
+            self.pump(self.entered.is_set)
+            self.assertEqual(manager.states(sid)[5], 'queued')
+            self.release.set()
+            self.pump(lambda: manager.states(sid)[5] == 'owned')
+        self.assertEqual(manager.history()[sid]['numbers'], [5])
+        self.assertEqual(self.errors, [])
+        manager.close()
+
     def test_fragment_setting_is_independent_and_captured_on_enqueue(self):
         app = self.app
         self.assertEqual(app.fragment_var.get(), 4)

@@ -195,7 +195,10 @@ class DownloadQueue:
         options = _copy(self._options(options))
         with self._condition:
             self._ensure_open()
+            # 只有在追剧详情中显式补下丢失文件时才允许绕过完成记录；
+            # 等待、暂停、失败等任务仍由原下载列表管理，避免重复入队。
             keys = {self._key(task) for task in self._tasks}
+            active = {self._key(task) for task in self._tasks if task['state'] != 'done'}
             added = 0
             for item in items:
                 if not item.get('url'):
@@ -207,9 +210,10 @@ class DownloadQueue:
                             state='waiting', progress=None, speed=0,
                             downloaded_bytes=0, total_bytes=None, error=None, output=None)
                 key = self._key(task)
-                if key not in keys:
+                if key not in keys or (item.get('replace_missing') and key not in active):
                     self._tasks.append(task)
                     keys.add(key)
+                    active.add(key)
                     added += 1
             self._save_locked()
             self._start_locked()

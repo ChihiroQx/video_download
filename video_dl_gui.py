@@ -45,6 +45,8 @@ from app_runtime import (
 )
 from gettext import gettext
 from download_queue import DownloadQueue
+from subscription_manager import SubscriptionManager
+from subscription_gui import SubscriptionWindow
 from extractor import enrich_media_sizes, extract_via_ytdlp, sniff_via_playwright
 from site_rules import RuleConfig, load_json, save_json
 from sniffer import BrowserPool
@@ -118,10 +120,13 @@ class App:
         root.geometry(self.settings.get('geometry', '980x820'))
         root.minsize(780, 620)
         self.download_entry_var = tk.StringVar(value='下载列表 · 0 项')
+        self.subscription_var = tk.StringVar(value=gettext('追剧列表'))
+        self.subscriptions = self.subscription_window = None
         self._poll_after_id = None
         self._build_ui()
         self._apply_settings()
         self._load_download_tasks()
+        self._load_subscriptions()
         root.protocol('WM_DELETE_WINDOW', self._on_close)
         self._poll_after_id = root.after(100, self._poll)
 
@@ -162,6 +167,8 @@ class App:
         if self._closing:
             return
         self._closing = True
+        if self.subscriptions:
+            self.subscriptions.close()
         self.extract_cancelled = True
         self.status_var.set('正在关闭：等待下载停止并保存队列…')
         self.download_entry_var.set('正在停止下载并保存队列…')
@@ -204,6 +211,9 @@ class App:
         self.download_entry_btn = ttk.Button(
             top_btns, textvariable=self.download_entry_var, command=self._open_download_list)
         self.download_entry_btn.pack(side='left', padx=3)
+        self.subscription_btn = ttk.Button(top_btns, textvariable=self.subscription_var,
+                                           command=lambda: self.subscription_window.show())
+        self.subscription_btn.pack(side='left', padx=3)
         ttk.Button(top_btns, text='规则配置', command=self._open_config).pack(side='left', padx=3)
 
         list_head = ttk.Frame(self.root)
@@ -406,6 +416,18 @@ class App:
                     self.progress_label.configure(text=label)
                 elif kind == 'download_change':
                     self._refresh_download_ui(data)
+                    if self.subscriptions:
+                        try:
+                            self.subscriptions.sync(data)
+                        except Exception as exc:
+                            self._log(gettext('同步追剧记录失败：{}\n').format(exc))
+                elif kind == 'subscription_result' and self.subscriptions and not self._closing:
+                    # 工作线程不能操作 Tk；统一在现有主线程轮询中落盘和更新窗口。
+                    try:
+                        self.subscriptions.accept(*data)
+                    except Exception as exc:
+                        self._log(gettext('追剧检查失败：{}\n').format(exc))
+                        self._refresh_subscriptions()
                 elif kind == 'download_log':
                     self._log(data)
                     if '保存队列失败' in data or '加载队列失败' in data:
@@ -672,6 +694,29 @@ class App:
 
 
     # ---------- 独立持久下载队列 ----------
+    def _load_subscriptions(self):
+        try:
+            self.subscriptions = SubscriptionManager(
+                user_data_path('subscriptions.json'), self.download_manager, self.config.find_profile,
+                self.fragment_var.get, self.q, self._refresh_subscriptions)
+            self.subscription_window = SubscriptionWindow(self, self.subscriptions)
+            if self.subscriptions.prefs['check_startup']:
+                self.subscriptions.check()
+            else:
+                self._refresh_subscriptions()
+        except Exception as exc:
+            # 独立账本异常不影响原有下载功能，也不覆盖无法解析的文件。
+            self.subscription_btn.configure(state='disabled')
+            self._log(gettext('无法加载追剧列表：{}\n').format(exc))
+
+    def _refresh_subscriptions(self):
+        if self._closing or self.subscription_window is None:
+            return
+        count = sum(list(self.subscriptions.states(sid).values()).count('new')
+                    for sid, row in self.subscriptions.items.items() if not row['completed'])
+        self.subscription_var.set(gettext('追剧列表 · {} 集更新').format(count) if count else gettext('追剧列表'))
+        self.subscription_window.refresh()
+
     def _load_download_tasks(self):
         try:
             self.download_manager = DownloadQueue(
